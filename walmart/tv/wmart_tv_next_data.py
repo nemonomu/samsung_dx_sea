@@ -1647,7 +1647,6 @@ def format_reviews(review_texts, limit=20):
 SKU_POPULARITY_BADGE_VALUES = {
     "overall pick",
     "best seller",
-    "rollback",
     "clearance",
     "reduced price",
     "flash deal",

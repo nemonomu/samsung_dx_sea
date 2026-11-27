@@ -47,6 +47,7 @@ setup_environment(__file__)
 
 from common.walmart_base import WalmartBaseCrawler
 from walmart.tv.wmart_tv_next_data import (
+    SKU_POPULARITY_BADGE_VALUES,
     WalmartNextDataClient,
     build_item_url,
     build_review_url,
@@ -644,17 +645,6 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
 
         return super().safe_extract_chain_list(element, base_field_name)
 
-    SKU_POPULARITY_ALLOWED_VALUES = {
-        'overall pick',
-        'best seller',
-        'rollback',
-        'clearance',
-        'reduced price',
-        'flash deal',
-        'sale',
-        'popular pick',
-    }
-
     @staticmethod
     def _money_value(value):
         if value in (None, ''):
@@ -721,7 +711,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             if not text:
                 continue
             key = text.lower()
-            if key not in cls.SKU_POPULARITY_ALLOWED_VALUES:
+            if key not in SKU_POPULARITY_BADGE_VALUES:
                 continue
             if key in seen:
                 continue
