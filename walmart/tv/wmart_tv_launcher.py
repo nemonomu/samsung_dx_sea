@@ -27,6 +27,7 @@ STATE_ROOT = ROOT / 'recovery' / 'walmart_tv_batches'
 
 
 def runtime_info():
+    from walmart.tv import lab_transport
     versions = {}
     for name in ('scrapling', 'curl_cffi'):
         try:
@@ -46,7 +47,7 @@ def runtime_info():
     return {'python': '.'.join(map(str, sys.version_info[:3])), 'versions': versions,
             'route_order': ['scrapling', 'curl_cffi_chrome', 'seleniumbase_chrome',
                             'zenrows_static', 'zenrows_js'],
-            'request_spacing_seconds': 10.1}
+            'request_spacing_seconds': lab_transport.REQUEST_SPACING}
 
 
 def _read_status(batch_id):

@@ -2038,6 +2038,93 @@ def parse_similar_product_names_from_json_response(response_json, current_item=N
     return parse_similar_product_names_from_html(response_json.get("html") or "", limit=limit)
 
 
+# Below-the-fold item-page API. The page loads it after hydration; the detail HTML carries its inputs.
+# The persisted-query hash is resolved by btf_hash.resolve (env, cache, JS-chunk discovery, last-resort value).
+BTF_SIMILAR_TITLE = "similar items you might like"
+_SELLER_ID_RE = re.compile(r"[0-9A-F]{32}")
+
+
+def build_btf_request(item, next_data, page_url, query_hash):
+    """Build the ItemByIdBtf POST from an already fetched detail response, or return (None, reason)."""
+    import uuid
+    data = get_initial_data(next_data) if next_data else {}
+    layout = (data.get("contentLayout") or {}) if isinstance(data, dict) else {}
+    meta = layout.get("pageMetadata") or {}
+    if not item or not meta.get("p13nMetadata") or not meta.get("lazyModules"):
+        return None, "p13n_inputs_missing"
+    product = data.get("product") if isinstance(data.get("product"), dict) else {}
+    seller = product.get("sellerId")
+    if not (isinstance(seller, str) and _SELLER_ID_RE.fullmatch(seller)):
+        return None, "seller_missing"
+    availability = product.get("availabilityStatus")
+    availability = availability if isinstance(availability, str) and availability else "IN_STOCK"
+    variables = {
+        "bbe": True, "channel": "WWW", "eCc": True, "eSb": True, "enableClickTrackingURL": False,
+        "enableDetailedBeacon": False, "enableExploreStylesModule": False, "enableFaqV2": False,
+        "enableItemInsights": False, "enableMultiSave": False, "enableOptimisticWeightUpdate": False,
+        "enablePromotionMessages": False, "enableRxDrugScheduleModal": False, "enableSignInToSeePrice": False,
+        "enableVariantMigration": False, "epsv": True, "fIdml": False, "fIdmlOrMrkDscrp": True,
+        "fMrkDscrp": True, "fRev": False, "fSId": True, "fetchP13N": True, "iId": str(item),
+        "isMobile": False, "layout": ["itemPageTwoGridDesktop"],
+        "p13nCls": {
+            "availabilityStatus": availability, "lazyModules": meta["lazyModules"], "p13NCallType": "BTF",
+            "p13nMetadata": meta["p13nMetadata"], "pageId": str(item), "skipPtcFetch": True,
+            "userClientInfo": {"callType": "CLIENT", "isZipLocated": True},
+            "userReqInfo": {"enableSlaBadgeV2": True, "isMoreOptionsTileEnabled": True,
+                            "refererContext": {"itemSwitchContext": {"refererItem": None, "sizeReferer": None,
+                                                                     "sizeReferers": None},
+                                               "source": "itempage", "sourceId": None,
+                                               "variantSwitch": False, "wmlspartner": None}},
+            "winnerDetails": {"fulfillmentOptions": ["SHIPPING"], "sellerId": seller, "storeId": ""},
+        },
+        "pageType": "ItemPageGlobalDesktop", "postProcessingVersion": 2, "tenant": "WM_GLASS", "version": "v2",
+    }
+    platform_version = (next_data.get("runtimeConfig") or {}).get("appVersion") if isinstance(next_data, dict) else None
+    if not (isinstance(platform_version, str) and platform_version.startswith("usweb-")):
+        return None, "platform_version_missing"
+    trace = uuid.uuid4().hex
+    headers = {"x-o-platform-version": platform_version,
+        "accept": "application/json", "content-type": "application/json", "accept-language": "en-US",
+        "x-o-bu": "WALMART-US", "x-o-mart": "B2C", "x-o-platform": "rweb", "tenant-id": "elh9ie",
+        "x-o-segment": "oaoh", "x-o-ccm": "server", "x-o-gql-query": "query ItemByIdBtf",
+        "x-apollo-operation-name": "ItemByIdBtf", "wm_mp": "true", "x-latency-trace": "1",
+        "x-enable-server-timing": "1", "callType": "CLIENT", "x-o-item-id": str(item), "WM_PAGE_URL": page_url,
+        "x-o-correlation-id": uuid.uuid4().hex[:36], "wm_qos.correlation_id": uuid.uuid4().hex[:36],
+        "traceparent": f"00-{trace}-{uuid.uuid4().hex[:16]}-00", "wm-client-traceid": trace,
+        "baggage": ("trafficType=customer,deviceType=desktop,renderScope=CSR,webRequestSource=Browser,"
+                    f"pageName=itemPage,isomorphicSessionId={uuid.uuid4().hex[:21]},"
+                    f"renderViewId={uuid.uuid4()},requestTs={int(time.time() * 1000)}"),
+    }
+    api = f"https://www.walmart.com/orchestra/pdp/graphql/ItemByIdBtf/{query_hash}/ip/{item}"
+    return (api, headers, {"variables": variables}), None
+
+
+def parse_btf_similar(payload, current_item, limit=30):
+    """Return (names, status). status: ok | not_provided (other carousels present) | invalid."""
+    if not isinstance(payload, dict) or payload.get("errors"):
+        return None, "invalid"
+    modules = (((payload.get("data") or {}).get("contentLayout") or {}).get("modules") or [])
+    if not modules:
+        return None, "invalid"
+    pairs, other_carousel = [], False
+    for module in modules:
+        if not isinstance(module, dict) or module.get("type") != "ItemCarousel":
+            continue
+        configs = module.get("configs") if isinstance(module.get("configs"), dict) else {}
+        products = list(_iter_similar_module_products(module))
+        if collapse_ws(configs.get("title")).lower() == BTF_SIMILAR_TITLE:
+            for node in products:
+                item, name = _similar_product_item_id(node), _similar_product_name(node)
+                if item and name:
+                    pairs.append((item, name))
+        elif products:
+            other_carousel = True
+    names = _join_unique_similar_names(pairs, current_item=current_item, limit=limit)
+    if names:
+        return names, "ok"
+    return None, ("not_provided" if other_carousel else "invalid")
+
+
 def _idml_spec_value(initial_data, display_name):
     idml = initial_data.get("idml") if isinstance(initial_data, dict) else None
     if not isinstance(idml, dict):

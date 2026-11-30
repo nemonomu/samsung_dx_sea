@@ -1625,6 +1625,22 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             add_note('review_inline_reused', f'item={item} page=1 reviews=1')
             return format_reviews(inline_reviews, limit=20), review_summary, True
 
+        # Page 1 of the review endpoint is the same ten reviews the detail page already carries when the
+        # detail review block is bound to this exact product/option (verified_inline checks lookupId and scope).
+        inline_page1 = [text for text in inline_reviews[:10] if isinstance(text, str) and text.strip()]
+        if (
+            verified_inline
+            and review_total is not None and review_total >= 2
+            and rating_total is not None and rating_total >= review_total
+            and re.fullmatch(r'[0-5](?:\.\d+)?', star_text)
+            and float(star_text) <= 5
+            and len(inline_page1) == len(inline_reviews[:10])
+            and len(inline_page1) >= min(review_total, 10)
+        ):
+            review_texts.extend(inline_page1)
+            page_number = 2
+            add_note('review_inline_page1_reused', f'item={item} page=1 reviews={len(inline_page1)}')
+
         while page_number <= max_page:
             page_added = False
             last_reason = 'no __NEXT_DATA__'

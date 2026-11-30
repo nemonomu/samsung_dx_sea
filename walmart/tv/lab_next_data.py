@@ -131,11 +131,35 @@ class WalmartLabClient(WalmartNextDataClient):
         self.last_result = {'next_data': None, 'html': '', 'source': None, 'meta': None, 'attempts': attempts}
         return self.last_result
 
+    def _similar_from_detail_session(self, url, current_item, prior):
+        """Use the detail response already in hand; only HTTP routes can post with their own session."""
+        route = prior.get('source')
+        data = prior.get('next_data')
+        if (route not in ('scrapling', 'curl_cffi_chrome') or not data or not current_item
+                or not hasattr(self.transport, 'capture_similar_btf')):
+            return None
+        product = get_initial_data(data).get('product') or {}
+        actual = product.get('usItemId') or item_id_from_url(product.get('canonicalUrl') or '')
+        if str(actual) != str(current_item):
+            return None
+        return self.transport.capture_similar_btf(
+            url, current_item, data, route, expected_zip=self.expected_zip,
+            location_zip=(prior.get('meta') or {}).get('location_zip'), html=prior.get('html'))
+
     def fetch_similar_product_names(self, url, current_item=None, wait_ms=6000,
                                     limit=30, *, browser_blocked=False):
         if self.phase == 'primary':
             prior = self.last_result or {}
             result = {'names': None, 'status': 'unverified', 'meta': {'reason': 'browser_unavailable'}}
+            btf = self._similar_from_detail_session(url, current_item, prior)
+            if btf is not None and btf.get('status') in ('ok', 'not_provided'):
+                names = btf.get('names')
+                self.similar_deferred = False
+                return {'names': names, 'source': btf['meta'].get('route') if names else None,
+                        'meta': {**btf['meta'], 'status': btf['status'], 'similar_count': btf['meta'].get('similar_count', 0),
+                                 'deferred': False}, 'attempts': []}
+            if btf is not None:
+                result = btf  # keep the reason if the browser path is also unavailable
             if not browser_blocked and hasattr(self.transport, 'capture_similar'):
                 result = self.transport.capture_similar(
                     url, current_item=current_item,

@@ -20,13 +20,17 @@ if __package__:
                                      parse_listing_products, parse_detail_product, parse_review_page,
                                      parse_similar_product_names_from_json_response, response_zip,
                                      parse_similar_product_names_from_html, parse_similar_product_names,
-                                     item_id_from_url, get_initial_data, product_scope_query_params)
+                                     item_id_from_url, get_initial_data, product_scope_query_params,
+                                     build_btf_request, parse_btf_similar)
+    from walmart.tv import btf_hash
 else:
     from wmart_tv_next_data import (WalmartNextDataClient, extract_next_data, is_blocked_html,
                                    parse_listing_products, parse_detail_product, parse_review_page,
                                    parse_similar_product_names_from_json_response, response_zip,
                                    parse_similar_product_names_from_html, parse_similar_product_names,
-                                   item_id_from_url, get_initial_data, product_scope_query_params)
+                                   item_id_from_url, get_initial_data, product_scope_query_params,
+                                   build_btf_request, parse_btf_similar)
+    import btf_hash
 
 _ca_lock = threading.Lock()
 
@@ -45,7 +49,13 @@ def configure_ca():
                 staged.unlink(missing_ok=True)
             os.environ['SSL_CERT_FILE'] = str(cert)
 
-REQUEST_SPACING = 10.1
+REQUEST_SPACING = 5.0
+BLOCKED_REQUEST_SPACING = 10.1  # used for the rest of the process after a 401/403/429
+_block_seen = False
+
+
+def current_spacing():
+    return max(REQUEST_SPACING, BLOCKED_REQUEST_SPACING) if _block_seen else REQUEST_SPACING
 _SENSITIVE = re.compile(r'auth|token|cookie|password|secret|session|email|phone|street|addressline|first.?name|last.?name|full.?name|user.?name|customer.?name|recipient|personal|shipping.?address|delivery.?address|billing.?address|user.?id|customer.?id', re.I)
 _EMAIL = re.compile(r'[A-Z0-9._%+-]+@[A-Z0-9.-]+\.[A-Z]{2,}', re.I)
 _SECRET_QUERY = re.compile(r'(?i)(apikey|api_key|token|session|password)=([^&\s"\']+)')
@@ -74,19 +84,30 @@ class LabTransport:
             pass
         elif route == 'scrapling':
             from scrapling.fetchers import Fetcher
+            jar = {}
             def fetch(url):
                 response = Fetcher.get(url, timeout=30, retries=0, stealthy_headers=False)
+                jar.update(dict(getattr(response, 'cookies', {}) or {}))
                 retry_after = next((value for key, value in response.headers.items()
                                     if str(key).lower() == 'retry-after'), None)
                 return (response.status, str(response.url), response.body.decode('utf-8', 'replace'), retry_after)
-            self._fetch = fetch
+            def post(url, headers, body):
+                response = Fetcher.post(url, json=body, headers=headers, cookies=jar, timeout=30,
+                                        retries=0, stealthy_headers=False)
+                retry_after = next((value for key, value in response.headers.items()
+                                    if str(key).lower() == 'retry-after'), None)
+                return response.status, response.body.decode('utf-8', 'replace'), retry_after
+            self._fetch, self._post = fetch, post
         elif route == 'curl_cffi_chrome':
             from curl_cffi import requests as curl_requests
             client = curl_requests.Session(impersonate='chrome')
             def fetch(url):
                 response = client.get(url, timeout=45)
                 return response.status_code, str(response.url), response.text, response.headers.get('retry-after')
-            self._fetch, self._close = fetch, client.close
+            def post(url, headers, body):
+                response = client.post(url, json=body, headers=headers, timeout=45)
+                return response.status_code, response.text, response.headers.get('retry-after')
+            self._fetch, self._close, self._post = fetch, client.close, post
         elif route == 'seleniumbase_chrome':
             from walmart.tv.seleniumbase_adapter import SeleniumBaseSession
             state = {'client': None, 'requested_url': None}
@@ -194,6 +215,63 @@ class LabTransport:
         except Exception as exc:
             return unverified(type(exc).__name__)
 
+    def capture_similar_btf(self, url, current_item, next_data, expected_zip=None, location_zip=None, html=None):
+        """Replay the page's below-the-fold API with the session that fetched the detail (no browser)."""
+        def result(status, names=None, **meta):
+            return {'names': names, 'status': status, 'meta': {'route': self.route, 'btf': True, **meta}}
+        post = getattr(self, '_post', None)
+        if post is None or not current_item:
+            return result('unverified', reason='btf_route_unavailable')
+        if expected_zip and location_zip != expected_zip:
+            return result('unverified', reason='location_mismatch_or_unverified', location_zip=location_zip)
+        refresh, last = False, None
+        for _ in range(2):
+            query_hash, hash_source = btf_hash.resolve(next_data, html, refresh=refresh)
+            request, reason = build_btf_request(current_item, next_data, url, query_hash)
+            if request is None:
+                return result('unverified', reason=reason)
+            last = self._post_btf(post, request, current_item, url, hash_source)
+            # A stale persisted-query hash answers with a client error other than rate limiting; look it up once more.
+            stale = (last['meta'].get('http_status') in (400, 404, 412) or last['meta'].get('reason') == 'btf_response_invalid')
+            if not stale or refresh or hash_source in ('env', 'discovered'):
+                return last
+            refresh = True
+        return last
+
+    def _post_btf(self, post, request, current_item, url, hash_source):
+        api, headers, body = request
+        def result(status, names=None, **meta):
+            return {'names': names, 'status': status, 'meta': {'route': self.route, 'btf': True,
+                                                               'hash_source': hash_source, **meta}}
+        self._pace()
+        started_at = datetime.now(timezone.utc).isoformat()
+        self._event(api, 'request_started', {'route': self.route, 'purpose': 'similar_btf',
+                                              'started_at_utc': started_at})
+        valid, info = False, {}
+        try:
+            status, text, retry_after = post(api, headers, body)
+            delay = self._honor_retry_after(status, retry_after)
+            info = {'http_status': status, 'retry_after_seconds': delay, 'bytes': len(text or '')}
+            if status != 200 or is_blocked_html(text or '', api):
+                return result('unverified', reason='btf_http_%s' % status, **info)
+            try:
+                payload = json.loads(text)
+            except ValueError:
+                return result('unverified', reason='btf_not_json', **info)
+            names, state = parse_btf_similar(payload, current_item)
+            if state == 'invalid':
+                return result('unverified', reason='btf_response_invalid', **info)
+            valid = True
+            if names:
+                return result('ok', names, similar_count=len(names.split(' ||| ')), **info)
+            return result('not_provided', reason='similar_module_absent', **info)
+        except Exception as exc:
+            return result('unverified', reason=type(exc).__name__, **info)
+        finally:
+            self._event(api, 'request_finished', {'route': self.route, 'purpose': 'similar_btf', 'valid': valid,
+                                                   'started_at_utc': started_at, **{k: v for k, v in info.items()
+                                                                                    if k != 'bytes'}})
+
     def _event(self, url, event, info):
         path = getattr(self, 'event_path', None)
         if not path:
@@ -271,10 +349,10 @@ class LabTransport:
                 except (ValueError, UnicodeError):
                     last = 0
                 if not_before is None:
-                    time.sleep(max(0, REQUEST_SPACING - (time.time() - last)))
+                    time.sleep(max(0, current_spacing() - (time.time() - last)))
                     next_value = time.time()
                 else:
-                    next_value = max(last, not_before - REQUEST_SPACING)
+                    next_value = max(last, not_before - current_spacing())
                 clock.seek(0)
                 clock.truncate()
                 clock.write(str(next_value).encode('ascii'))
@@ -300,6 +378,9 @@ class LabTransport:
             return None
 
     def _honor_retry_after(self, status, value):
+        global _block_seen
+        if status in (401, 403, 429):
+            _block_seen = True
         delay = self._retry_delay(value) if status == 429 else None
         if delay is not None:
             self._clock(not_before=time.time() + delay)

@@ -53,6 +53,16 @@ class ChainedTransport:
         with self._request_lock:
             return self._prepare(self.control).request_backup(url, accept)
 
+    def capture_similar_btf(self, url, current_item, next_data, route, expected_zip=None, location_zip=None,
+                            html=None):
+        """Run the similar-items API call on the same route and session that served the detail page."""
+        with self._request_lock:
+            client = self.clients.get(route)
+            if self.backup_only or client is None or not hasattr(client, 'capture_similar_btf'):
+                return {'names': None, 'status': 'unverified', 'meta': {'reason': 'btf_route_unavailable'}}
+            return self._prepare(client).capture_similar_btf(
+                url, current_item, next_data, expected_zip=expected_zip, location_zip=location_zip, html=html)
+
     def capture_similar(self, url, current_item, expected_zip=None, reuse=False,
                         initial_html=None, initial_final_url=None, wait_seconds=7):
         with self._request_lock:
