@@ -98,7 +98,7 @@ class DetailIdentityFallbackTests(unittest.TestCase):
         self.renderer = Mock()
         self.client = WalmartNextDataClient(renderer=self.renderer)
         self.client.fetch_zenrows_html = Mock(side_effect=AssertionError('unexpected ZenRows'))
-        self.client.fetch_similar_product_names = Mock()
+        self.client.fetch_similar_product_names = Mock(return_value={'names': None, 'meta': {}})
 
     def crawl(self):
         return self.crawler.crawl_detail_next_data(
@@ -117,7 +117,7 @@ class DetailIdentityFallbackTests(unittest.TestCase):
         self.assertEqual(row['item'], '100')
         self.assertEqual(row['_detail_source'], 'browser_render')
         self.assertIsNone(row['retailer_sku_name_similar'])
-        self.client.fetch_similar_product_names.assert_not_called()
+        self.client.fetch_similar_product_names.assert_called_once()
         self.renderer.fetch_html.assert_called_once()
         self.client.fetch_zenrows_html.assert_not_called()
 
@@ -132,6 +132,30 @@ class DetailIdentityFallbackTests(unittest.TestCase):
         self.renderer.fetch_html.assert_called_once()
         self.client.fetch_similar_product_names.assert_not_called()
         self.client.fetch_zenrows_html.assert_not_called()
+
+    def test_missing_similar_uses_backup_result(self):
+        self.client.direct_enabled = False
+        self.renderer.fetch_html.return_value = (
+            {'source': 'browser_render', 'content_valid': True},
+            self.html('100', self.product['retailer_sku_name']),
+        )
+        self.client.fetch_similar_product_names.return_value = {
+            'names': 'Related TV', 'source': 'zenrows_json', 'meta': {'status': 200},
+        }
+        row = self.crawl()
+        self.assertEqual(row['retailer_sku_name_similar'], 'Related TV')
+        self.client.fetch_similar_product_names.assert_called_once()
+
+    def test_similar_backup_failure_preserves_detail(self):
+        self.client.direct_enabled = False
+        self.renderer.fetch_html.return_value = (
+            {'source': 'browser_render', 'content_valid': True},
+            self.html('100', self.product['retailer_sku_name']),
+        )
+        self.client.fetch_similar_product_names.side_effect = RuntimeError('failed')
+        row = self.crawl()
+        self.assertEqual(row['item'], '100')
+        self.assertIsNone(row['retailer_sku_name_similar'])
 
     def test_matching_name_redirect_keeps_direct_response(self):
         self.client.fetch_direct_html = Mock(return_value=(

@@ -380,9 +380,57 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             total_products = len(product_list)
             deferred_misses = {}
             deferred_mst_specs = {}
+            deferred_partials = {}
+            partial_queue = None
+            full_miss_queue = None
+            if getattr(self, '_lab_transport', None) is not None:
+                from pathlib import Path
+                from walmart.tv.lab_partial_recovery import PartialQueue
+                from walmart.tv.lab_full_miss import FullMissQueue
+                root = Path(getattr(self, 'save_recovery_dir', Path(__file__).resolve().parents[2] / 'recovery' / 'walmart_tv'))
+                partial_queue = PartialQueue(root / 'lab_partials', self.batch_id)
+                full_miss_queue = FullMissQueue(root / 'lab_full_misses', self.batch_id)
+                fresh = []
+                prior_misses = []
+                for index, product in indexed_products:
+                    try:
+                        prior = partial_queue.read(product)
+                    except Exception as exc:
+                        self._record_run_error('lab_partial_snapshot', product, type(exc).__name__)
+                        if not getattr(self, '_lab_zenrows_only', False):
+                            fresh.append((index, product))
+                        continue
+                    if prior is None:
+                        try:
+                            miss = full_miss_queue.read(product)
+                        except Exception as exc:
+                            self._record_run_error('lab_full_miss_snapshot', product, type(exc).__name__)
+                            miss = None
+                        if miss is None:
+                            if not getattr(self, '_lab_zenrows_only', False):
+                                fresh.append((index, product))
+                        else:
+                            deferred_misses[index] = miss
+                            prior_misses.append(product)
+                    else:
+                        deferred_partials[index] = (product, prior)
+                indexed_products = fresh
+                if prior_misses:
+                    deferred_mst_specs.update(self.load_mst_specs_cache(prior_misses))
 
-            def save_collected(index, product, combined_data, label='NEXT_DATA parallel HIT'):
+            def save_collected(index, product, combined_data, label='NEXT_DATA parallel HIT', allow_defer=True):
                 try:
+                    if partial_queue is not None and allow_defer:
+                        failed_reviews = [url for url in combined_data.get('_lab_failed_urls') or []
+                                          if '/reviews/' in url]
+                        if failed_reviews or combined_data.get('_lab_similar_deferred') or combined_data.get('_review_mismatch'):
+                            try:
+                                partial_queue.add(product, combined_data)
+                                deferred_partials[index] = (product, combined_data)
+                                print(f'[DETAIL PARTIAL QUEUED] index={index}; primary values preserved', flush=True)
+                                return False
+                            except Exception as exc:
+                                self._record_run_error('lab_partial_snapshot', product, type(exc).__name__)
                     print(f"\n[{index}/{total_products}] {product.get('retailer_sku_name') or 'N/A'}")
                     review_count = self._formatted_review_count(combined_data.get('detailed_review_content'))
                     print(
@@ -393,19 +441,56 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                     if self.save_detail_result(combined_data):
                         self._record_saved(detail=True)
                         print(f"[DETAIL SAVED] {self.detail_report['detail_records']}/{total_products}", flush=True)
+                        return True
                     else:
                         self._record_run_error('detail_save_rejected', product, 'validated detail row was not saved')
                 except Exception as error:
                     self._record_run_error('detail', product, type(error).__name__)
                     print(f"[DETAIL ITEM SKIP] index={index} stage=save error={type(error).__name__}")
+                return False
+
+            def record_primary_miss(index, product, entry):
+                if full_miss_queue is None:
+                    return
+                try:
+                    full_miss_queue.add(product, entry.get('reason'), entry.get('diagnostics'), entry.get('error'))
+                except Exception as exc:
+                    self._record_run_error('lab_full_miss_snapshot', product, type(exc).__name__)
 
             for chunk_start in range(0, total_products, self.detail_next_data_chunk_size):
                 chunk = indexed_products[chunk_start:chunk_start + self.detail_next_data_chunk_size]
-                _, chunk_misses, mst_specs = self._collect_detail_initial_parallel(
-                    chunk, on_result=save_collected,
-                )
+                if full_miss_queue is not None:
+                    _, chunk_misses, mst_specs = self._collect_detail_initial_parallel(
+                        chunk, on_result=save_collected, on_miss=record_primary_miss,
+                    )
+                else:
+                    _, chunk_misses, mst_specs = self._collect_detail_initial_parallel(
+                        chunk, on_result=save_collected,
+                    )
                 deferred_misses.update(chunk_misses)
                 deferred_mst_specs.update(mst_specs)
+
+            if deferred_partials:
+                from walmart.tv.lab_partial_recovery import recover_partial
+                self.detail_report['lab_partial_unresolved'] = []
+                print(f'[DETAIL PARTIAL RECOVERY] primary pass complete; items={len(deferred_partials)}', flush=True)
+                for index, (product, primary_row) in sorted(deferred_partials.items()):
+                    try:
+                        row, recovery_events = recover_partial(self, product, primary_row, self._lab_transport)
+                        partial_queue.progress(product, row, recovery_events)
+                    except Exception as exc:
+                        row, recovery_events = dict(primary_row), [{'stage': 'partial', 'status': 'failed', 'error': type(exc).__name__}]
+                    unresolved_fields = bool(row.get('_lab_failed_urls') or row.get('_lab_similar_deferred') or row.get('_review_mismatch'))
+                    if unresolved_fields:
+                        self.detail_report['lab_partial_unresolved'].append({
+                            'url': product.get('product_url'), 'events': recovery_events,
+                        })
+                    saved = save_collected(index, product, row, 'LAB PARTIAL RECOVERY', allow_defer=False)
+                    if saved and not unresolved_fields:
+                        try:
+                            partial_queue.complete(product)
+                        except Exception as exc:
+                            self._record_run_error('lab_partial_snapshot', product, type(exc).__name__)
 
             unresolved = {}
             if deferred_misses:
@@ -413,10 +498,31 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                     f"\n[INFO] Initial detail pass complete: "
                     f"deferred={len(deferred_misses)}; starting final ZenRows recovery"
                 )
+                def save_recovered(index, product, row):
+                    pending_partial = bool(
+                        [url for url in row.get('_lab_failed_urls') or [] if '/reviews/' in url]
+                        or row.get('_lab_similar_deferred') or row.get('_review_mismatch')
+                    ) if partial_queue is not None else False
+                    preserved = not pending_partial
+                    if pending_partial:
+                        try:
+                            partial_queue.add(product, row)
+                            preserved = True
+                            self.detail_report.setdefault('lab_partial_unresolved', []).append({
+                                'url': product.get('product_url'), 'events': [{'stage': 'backup', 'status': 'partial'}],
+                            })
+                        except Exception as exc:
+                            self._record_run_error('lab_partial_snapshot', product, type(exc).__name__)
+                    saved = save_collected(index, product, row, 'ZENROWS FINAL HIT', allow_defer=False)
+                    if saved and preserved and full_miss_queue is not None:
+                        try:
+                            full_miss_queue.complete(product)
+                        except Exception as exc:
+                            self._record_run_error('lab_full_miss_snapshot', product, type(exc).__name__)
                 recovered, unresolved = self.collect_detail_zenrows_recovery_parallel(
                     deferred_misses,
                     deferred_mst_specs,
-                    on_result=lambda index, product, row: save_collected(index, product, row, 'ZENROWS FINAL HIT'),
+                    on_result=save_recovered,
                 )
                 self.parallel_miss_reasons = {
                     index: entry.get('reason') or 'unknown'
@@ -513,7 +619,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             missing_details = total_products - self.detail_report['detail_records']
             if missing_details:
                 print(f"[INCOMPLETE] Detail quota: verified={total_products - missing_details} target={total_products}")
-            return unsaved == 0 and missing_details == 0
+            return (unsaved == 0 and missing_details == 0
+                    and not self.detail_report.get('lab_partial_unresolved'))
 
         except Exception as e:
             print(f"[ERROR] Crawler failed: {e}")
@@ -896,11 +1003,28 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
     ):
         diagnostics = []
         try:
-            renderer = None if zenrows_only else self._get_browser_renderer()
-            client = WalmartNextDataClient(
-                direct_enabled=not zenrows_only and renderer is None,
-                renderer=renderer,
-            )
+            lab_transport = getattr(self, '_lab_transport', None)
+            staged = getattr(self, '_lab_staged_details', {}) if not zenrows_only else {}
+            cached = staged.pop(product.get('product_url'), None) if staged else None
+            if cached:
+                if cached.get('status') != 'ok':
+                    return index, None, None, cached.get('reason') or 'unknown', cached.get('diagnostics') or []
+                combined = dict(cached.get('row') or {})
+                for field in self.PASSTHROUGH_FIELDS:
+                    if field in product:
+                        combined[field] = product[field]
+                return index, combined, None, None, []
+            if lab_transport is not None:
+                from walmart.tv.lab_next_data import WalmartLabClient
+                expected_zip = getattr(self, '_lab_listing_zips', {}).get(product.get('product_url'))
+                client = WalmartLabClient(lab_transport, 'backup' if zenrows_only else 'primary',
+                                          expected_zip=expected_zip)
+            else:
+                renderer = None if zenrows_only else self._get_browser_renderer()
+                client = WalmartNextDataClient(
+                    direct_enabled=not zenrows_only and renderer is None,
+                    renderer=renderer,
+                )
             combined_data = self.crawl_detail_next_data(
                 product,
                 next_data_client=client,
@@ -910,6 +1034,23 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                 log=False,
                 diagnostics=diagnostics,
             )
+            if combined_data and lab_transport is not None:
+                failed_urls = sorted(client.failed_urls)
+                review_total = normalize_int(combined_data.get('count_of_reviews'))
+                if (review_total is not None and
+                        self._formatted_review_count(combined_data.get('detailed_review_content')) >= min(review_total, 20)):
+                    recovered = [url for url in failed_urls if '/reviews/' in url]
+                    failed_urls = [url for url in failed_urls if '/reviews/' not in url]
+                    if recovered:
+                        combined_data.setdefault('_review_notes', []).append({
+                            'stage': 'review_primary_alternative', 'product': product,
+                            'message': f'{len(recovered)} failed page(s); required reviews obtained from other primary pages',
+                            'logged': False,
+                        })
+                        combined_data['_fast_errors'] = [error for error in combined_data.get('_fast_errors') or []
+                                                         if not str(error.get('stage') or '').startswith('review_page')]
+                combined_data['_lab_failed_urls'] = failed_urls
+                combined_data['_lab_similar_deferred'] = client.similar_deferred
             reason = None if combined_data else self._parallel_miss_reason(diagnostics)
             return index, combined_data, None, reason, diagnostics
         except Exception as e:
@@ -996,7 +1137,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
         finally:
             executor.shutdown(wait=True, cancel_futures=True)
 
-    def _collect_detail_initial_parallel(self, indexed_products, *, on_result=None):
+    def _collect_detail_initial_parallel(self, indexed_products, *, on_result=None, on_miss=None):
         if not indexed_products:
             return {}, {}, {}
 
@@ -1039,6 +1180,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                     'diagnostics': diagnostics,
                     'error': error,
                 }
+                if on_miss is not None:
+                    on_miss(result_index, product, initial_misses[result_index])
 
         print(
             f"[DETAIL CHUNK END] loaded={len(results)} targets={len(indexed_products)} "
@@ -1456,6 +1599,16 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
         review_total_hint = review_total if review_total is not None else 1
         expected_review_count, page_limit, max_page = review_limits(review_total_hint)
 
+        def accept_direct_review(data):
+            parsed = parse_review_page(data, limit=10)
+            seen = set(review_texts)
+            total = review_total
+            if total is None:
+                total = normalize_int(parsed.get('total_review_count'))
+            expected = min(total, 20) if total is not None else expected_review_count
+            required = min(10, max(1, expected - len(seen)))
+            return len(set(parsed.get('reviews') or ()) - seen) >= required
+
         page_number = 1
         # A single review has no ordering or pagination ambiguity.
         if (
@@ -1485,6 +1638,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                     direct_retries=1,
                     use_zenrows=True,
                     js_render_fallback=True,
+                    accept_direct_review=accept_direct_review if retry_index == 1 else None,
                 )
                 if log:
                     self._log_next_data_attempts('review', item, page_number, result)
@@ -1724,7 +1878,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                 continue
 
             parsed = parse_detail_product(next_data, html_text=result.get('html'))
-            if not parsed.get('retailer_sku_name_similar') and result.get('source') == 'browser_render':
+            if not parsed.get('retailer_sku_name_similar') and result.get('source') in ('browser_render', 'seleniumbase_chrome'):
                 parsed['retailer_sku_name_similar'] = (result.get('meta') or {}).get('similar_names')
             if not parsed.get('discount_type'):
                 parsed['discount_type'] = parse_discount_type_from_html(result.get('html'))
@@ -1743,6 +1897,26 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             if not item:
                 add_diagnostic('detail_next_data_item_missing', 'item missing in parsed detail')
                 continue
+
+            if not parsed.get('retailer_sku_name_similar') and self._env_bool('WALMART_TV_SIMILAR_JSON_FALLBACK', True):
+                browser_blocked = any(
+                    attempt.get('source') == 'browser_render' and attempt.get('error') == 'explicit_block'
+                    for attempt in (result.get('attempts') or ())
+                )
+                try:
+                    similar = client.fetch_similar_product_names(
+                        url, current_item=item,
+                        wait_ms=self._env_int('WALMART_TV_SIMILAR_JSON_WAIT_MS', 6000, minimum=0),
+                        browser_blocked=browser_blocked,
+                    )
+                    parsed['retailer_sku_name_similar'] = self._normalize_similar_value(similar.get('names'))
+                    if log:
+                        meta = similar.get('meta') or {}
+                        print(f"  [NEXT_DATA similar] source={similar.get('source') or '-'}, "
+                              f"status={meta.get('status') or '-'}, count={meta.get('similar_count', 0)}")
+                except Exception as exc:
+                    if log:
+                        print(f'  [NEXT_DATA similar] error={type(exc).__name__}')
 
             if not self._has_required_price(parsed.get('final_sku_price')):
                 if log:
@@ -2068,7 +2242,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
         from walmart.tv.wmart_tv_save_recovery import retry_db_write
         return retry_db_write(self, product, self._upsert_item_mst_once)
 
-    def _upsert_item_mst_once(self, product):
+    def _upsert_item_mst_once(self, product, *, commit=True):
         """tv_item_mst 테이블에 INSERT 또는 UPDATE
         - 조회 결과 없음 → INSERT (sku, screen_size)
         - 조회 결과 있음 → SKU/화면 크기는 빈값만 보완
@@ -2099,7 +2273,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                     INSERT INTO tv_item_mst (item, account_name, sku, product_url, screen_size, is_product)
                     VALUES (%s, %s, %s, %s, %s, TRUE)
                 """, (item, self.account_name, new_sku, product_url, new_screen_size))
-                self.db_conn.commit()
+                if commit:
+                    self.db_conn.commit()
                 print(f"  → DB: ITEM_MST INSERT")
             else:
                 # 기존 값이 없는 필드만 업데이트
@@ -2132,7 +2307,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                         UPDATE tv_item_mst SET {', '.join(updates)}
                         WHERE item = %s AND account_name = %s
                     """, params)
-                    self.db_conn.commit()
+                    if commit:
+                        self.db_conn.commit()
                     print(f"  → DB: ITEM_MST UPDATE ({', '.join(updated_info)})")
                 else:
                     pass  # ITEM_MST 업데이트할 필드 없음

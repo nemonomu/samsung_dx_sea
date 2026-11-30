@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -704,6 +705,52 @@ class DetailRunFlowTests(unittest.TestCase):
 
 
 class ReviewCollectionTests(unittest.TestCase):
+    def test_first_direct_review_page_skips_browser_and_duplicate_page_uses_backups(self):
+        first_page = [f'first review {index}' for index in range(10)]
+        second_page = [f'second review {index}' for index in range(10)]
+        page1_url = build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)
+        page2_url = build_review_url(ITEM, 2, SCOPED_PRODUCT_URL)
+        order = []
+
+        def body(texts, page):
+            data = review_next_data(
+                ITEM, texts, 20, 25, 4.5,
+                conditionGroupCode='2', classType='REGULAR', page=str(page),
+            )
+            return '<script id="__NEXT_DATA__">' + json.dumps(data) + '</script>'
+
+        def direct(url, *, retries, timeout):
+            order.append(('direct', url))
+            self.assertEqual((retries, timeout), (0, 5))
+            return {'status': 200}, body(first_page, 1 if url == page1_url else 2)
+
+        def browser(url):
+            order.append(('browser', url))
+            return {'blocked': True}, ''
+
+        def zenrows(url, *, js_render):
+            order.append(('zenrows', url))
+            self.assertFalse(js_render)
+            return {'status': 200}, body(second_page, 2)
+
+        renderer = unittest.mock.Mock()
+        renderer.fetch_html.side_effect = browser
+        client = WalmartNextDataClient(direct_enabled=False, renderer=renderer)
+        client.fetch_direct_html = direct
+        client.fetch_zenrows_html = zenrows
+        detailed, _, complete = bare_crawler().collect_reviews_next_data(
+            ITEM, '20', [], {'product_url': SCOPED_PRODUCT_URL},
+            next_data_client=client, record_errors=False, log=False,
+        )
+        self.assertTrue(complete)
+        self.assertEqual(detailed.count(' ||| ') + 1, 20)
+        self.assertEqual(order, [
+            ('direct', page1_url),
+            ('direct', page2_url),
+            ('browser', page2_url),
+            ('zenrows', page2_url),
+        ])
+
     def test_no_ratings_skips_review_request(self):
         client = FakeNextDataClient({})
         detailed, summary, complete = bare_crawler().collect_reviews_next_data(

@@ -36,6 +36,8 @@ class SavedPageReplayTests(unittest.TestCase):
         crawler.extract_sku = Mock(return_value=(None, None, None, None, None))
         crawler.extract_screen_size = Mock(return_value=(None, None, None, None))
         crawler.extract_model_year = Mock(return_value=None)
+        # This saved-page replay tests detail transport without a separate similar-item request.
+        crawler._env_bool = lambda name, default=False: False if name == 'WALMART_TV_SIMILAR_JSON_FALLBACK' else default
         def reviews(item, count, inline, product, star_rating=None, count_of_star_ratings=None, **kwargs):
             return None, {'count_of_reviews': count, 'star_rating': star_rating,
                           'count_of_star_ratings': count_of_star_ratings}, False

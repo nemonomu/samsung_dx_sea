@@ -8,7 +8,7 @@ import time
 from urllib.parse import parse_qs, urlparse
 
 from walmart.tv.wmart_tv_next_data import (
-    WalmartNextDataClient, _response_location_confirmed, extract_next_data, find_reviews_node,
+    ReviewDirectGate, WalmartNextDataClient, _response_location_confirmed, extract_next_data, find_reviews_node,
     get_initial_data, has_listing_products, is_blocked_html, is_explicit_block_page, item_id_from_url,
     product_scope_query_params,
     response_zip, review_response_scope_error, parse_similar_product_names_from_html,
@@ -37,6 +37,7 @@ class WalmartTVBrowserRenderer:
         self._detail_failure_backend = None
         self._detail_failed_items = set()
         self._preferred_detail_backend = None
+        self.review_direct_gate = ReviewDirectGate()
 
     def record_location(self, meta, route):
         if self._location_counts is None:

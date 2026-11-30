@@ -210,10 +210,15 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
             print(f"[ERROR] Initialize failed: URL template load failed (account={self.account_name}, page_type={self.page_type})")
             return False
 
-        renderer = getattr(self, '_integrated_renderer', None)
-        if renderer is None and not self.listing_browser_first:
-            renderer = self._owned_listing_renderer = WalmartTVBrowserRenderer(setup_zip=False, retry_once=True)
-        self.next_data_client = WalmartNextDataClient(direct_enabled=renderer is None, renderer=renderer)
+        lab_transport = getattr(self, '_lab_transport', None)
+        if lab_transport is not None:
+            from walmart.tv.lab_next_data import WalmartLabClient
+            self.next_data_client = WalmartLabClient(lab_transport, 'primary')
+        else:
+            renderer = getattr(self, '_integrated_renderer', None)
+            if renderer is None and not self.listing_browser_first:
+                renderer = self._owned_listing_renderer = WalmartTVBrowserRenderer(setup_zip=False, retry_once=True)
+            self.next_data_client = WalmartNextDataClient(direct_enabled=renderer is None, renderer=renderer)
         self.skip_walmart_search = True
 
         # 6. calendar_week/log cleanup
@@ -237,7 +242,9 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
         return True
 
     def crawl_page_direct(self, page_number, client=None, use_zenrows=True):
-        url = build_listing_url(self.url_template, page_number, self.page_type)
+        url = (self.url_template.replace('{page}', str(page_number))
+               if getattr(self, '_lab_transport', None) is not None
+               else build_listing_url(self.url_template, page_number, self.page_type))
         result = (client or self.next_data_client).fetch_next_data(
             url,
             direct_retries=1,

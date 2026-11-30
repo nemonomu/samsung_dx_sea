@@ -220,10 +220,15 @@ class WalmartTVMainCrawler(WalmartBaseCrawler):
             print(f"[ERROR] Initialize failed: URL template load failed (account={self.account_name}, page_type={self.page_type})")
             return False
 
-        renderer = getattr(self, '_integrated_renderer', None)
-        if renderer is None and not self.listing_browser_first:
-            renderer = self._owned_listing_renderer = WalmartTVBrowserRenderer(setup_zip=False, retry_once=True)
-        self.next_data_client = WalmartNextDataClient(direct_enabled=renderer is None, renderer=renderer)
+        lab_transport = getattr(self, '_lab_transport', None)
+        if lab_transport is not None:
+            from walmart.tv.lab_next_data import WalmartLabClient
+            self.next_data_client = WalmartLabClient(lab_transport, 'primary')
+        else:
+            renderer = getattr(self, '_integrated_renderer', None)
+            if renderer is None and not self.listing_browser_first:
+                renderer = self._owned_listing_renderer = WalmartTVBrowserRenderer(setup_zip=False, retry_once=True)
+            self.next_data_client = WalmartNextDataClient(direct_enabled=renderer is None, renderer=renderer)
         self.skip_walmart_search = True
 
         # 6. calendar_week/log cleanup

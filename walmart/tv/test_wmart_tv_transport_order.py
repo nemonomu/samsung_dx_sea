@@ -1,10 +1,11 @@
 from contextlib import redirect_stdout
+from datetime import datetime, timezone
 from io import StringIO
 import json
 import unittest
 from unittest.mock import Mock, patch
 
-from walmart.tv.wmart_tv_next_data import WalmartNextDataClient
+from walmart.tv.wmart_tv_next_data import ReviewDirectGate, WalmartNextDataClient
 
 
 URL = 'https://www.walmart.com/ip/example/100'
@@ -27,6 +28,79 @@ def direct(body='', status=403):
 def rendered(body=''):
     return {'source': 'browser_render', 'status': None, 'content_valid': bool(body),
             'location_verified': True, 'location_zip': '11581'}, body
+
+
+class ReviewDirectGateTests(unittest.TestCase):
+    def test_distinct_transient_failures_pause_and_allow_only_one_probe(self):
+        now = 100
+        gate = ReviewDirectGate()
+        failure = {'error_class': 'ReadTimeout'}
+        with patch('walmart.tv.wmart_tv_next_data.time.monotonic', side_effect=lambda: now):
+            stale = gate.start()
+            for item in ('100', '100', '200', '300', '400'):
+                ticket = gate.start()
+                self.assertIsNotNone(ticket)
+                gate.finish(ticket, item, failure, accepted=False)
+            gate.finish(gate.start(), '500', {'status': 503}, accepted=False)
+            gate.finish(stale, '001', {'status': 200}, accepted=True)
+            self.assertIsNone(gate.start())
+
+            now += 60
+            probe = gate.start()
+            self.assertIsNotNone(probe)
+            self.assertIsNone(gate.start())
+            gate.finish(probe, '600', {'status': 200}, accepted=False)
+            self.assertIsNone(gate.start())
+
+            now += 60
+            gate.finish(gate.start(), '600', {'status': 200}, accepted=True)
+            self.assertIsNotNone(gate.start())
+            self.assertIsNotNone(gate.start())
+
+    def test_429_uses_retry_after_even_when_page_looks_blocked(self):
+        now = 100
+        gate = ReviewDirectGate()
+        with patch('walmart.tv.wmart_tv_next_data.time.monotonic', side_effect=lambda: now):
+            gate.finish(gate.start(), '100', {
+                'status': 429, 'blocked': True, 'retry_after': '180',
+            }, accepted=False)
+            now += 179
+            self.assertIsNone(gate.start())
+            now += 1
+            self.assertIsNotNone(gate.start())
+            self.assertIsNone(gate.start())
+
+    def test_429_http_date_is_read_from_the_fetch_response(self):
+        url = 'https://www.walmart.com/reviews/product/100'
+        client = WalmartNextDataClient()
+        response = Mock(
+            status_code=429, url=url, text='Too many requests',
+            headers={'Retry-After': 'Thu, 19 Nov 2026 04:40:00 GMT'},
+        )
+        with patch.object(client.session, 'get', return_value=response):
+            meta, _ = client.fetch_direct_html(url, retries=0)
+        now = datetime(2026, 11, 19, 4, 38, tzinfo=timezone.utc)
+        with patch('walmart.tv.wmart_tv_next_data.datetime', wraps=datetime) as clock:
+            clock.now.return_value = now
+            self.assertEqual(ReviewDirectGate()._retry_delay(meta['retry_after']), 120)
+
+    def test_http_200_block_is_shared_across_clients_for_this_batch(self):
+        from walmart.tv.wmart_tv_render import WalmartTVBrowserRenderer
+
+        renderer = WalmartTVBrowserRenderer()
+        renderer.fetch_html = Mock(return_value=rendered())
+        first = WalmartNextDataClient(renderer=renderer, direct_enabled=False)
+        second = WalmartNextDataClient(renderer=renderer, direct_enabled=False)
+        first.fetch_direct_html = Mock(return_value=(
+            {'status': 200, 'blocked': True}, '<title>Robot or human?</title>',
+        ))
+        second.fetch_direct_html = Mock()
+        for client, item in ((first, '100'), (second, '200')):
+            url = f'https://www.walmart.com/reviews/product/{item}'
+            client.fetch_next_data(url, use_zenrows=False, accept_direct_review=lambda data: True)
+        first.fetch_direct_html.assert_called_once()
+        second.fetch_direct_html.assert_not_called()
+        self.assertEqual(renderer.fetch_html.call_count, 2)
 
 
 class TransportOrderTests(unittest.TestCase):

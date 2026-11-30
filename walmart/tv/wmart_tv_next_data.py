@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from html import unescape as html_unescape
 from pathlib import Path
 from urllib.parse import parse_qs, parse_qsl, urlencode, urljoin, urlparse
@@ -389,6 +390,82 @@ def read_zenrows_api_key(config_path=None):
     return match.group(1) if match else None
 
 
+# 통합: 별도 Walmart 작업본의 리뷰 직접 요청 상태를 본 수집기에서 공유한다.
+class ReviewDirectGate:
+    """Share direct-review availability across one batch's workers."""
+
+    failure_limit = 5
+    cooldown_seconds = 60
+
+    def __init__(self):
+        self._lock = threading.Lock()
+        self._failed_items = set()
+        self._resume_at = None
+        self._probe_active = False
+        self._generation = 0
+        self._disabled = False
+
+    def start(self):
+        with self._lock:
+            if self._disabled or self._probe_active:
+                return None
+            probe = self._resume_at is not None
+            if probe and time.monotonic() < self._resume_at:
+                return None
+            self._probe_active = probe
+            return self._generation, probe
+
+    def _pause(self, seconds):
+        resume_at = time.monotonic() + seconds
+        self._resume_at = max(self._resume_at or resume_at, resume_at)
+        self._generation += 1
+        self._probe_active = False
+        self._failed_items.clear()
+
+    def _retry_delay(self, value):
+        value = (value or '').strip()
+        if value.isascii() and value.isdecimal():
+            return float(value)
+        try:
+            retry_at = parsedate_to_datetime(value)
+        except (TypeError, ValueError, OverflowError):
+            return self.cooldown_seconds
+        if retry_at.tzinfo is None:
+            retry_at = retry_at.replace(tzinfo=timezone.utc)
+        return max(0, (retry_at - datetime.now(timezone.utc)).total_seconds())
+
+    def finish(self, ticket, item, meta, *, accepted):
+        generation, probe = ticket
+        status = meta.get('status')
+        with self._lock:
+            if self._disabled:
+                return
+            if status == 429:
+                self._pause(self._retry_delay(meta.get('retry_after')))
+                return
+            if meta.get('blocked') or status in (401, 403):
+                self._disabled = True
+                return
+            if generation != self._generation:
+                return
+            if probe:
+                if accepted:
+                    self._resume_at = None
+                    self._probe_active = False
+                else:
+                    self._pause(self.cooldown_seconds)
+                return
+            if (
+                isinstance(status, int) and 500 <= status < 600
+                or meta.get('error_class') in ('Timeout', 'ConnectTimeout', 'ReadTimeout', 'ConnectionError')
+            ):
+                self._failed_items.add(item)
+                if len(self._failed_items) >= self.failure_limit:
+                    self._pause(self.cooldown_seconds)
+            else:
+                self._failed_items.clear()
+
+
 class WalmartNextDataClient:
     _location_lock = threading.Lock()
     _location_failures = 0
@@ -411,16 +488,22 @@ class WalmartNextDataClient:
         self.renderer = renderer
         self._rendered_pages = {}
 
-    def fetch_direct_html(self, url, retries=1):
+    def fetch_direct_html(self, url, retries=1, *, timeout=None):
         last_meta = None
         last_html = ""
         for attempt in range(1, retries + 2):
             started = time.time()
             meta = {"source": "direct", "url": url, "status": None, "final_url": None, "elapsed_sec": None, "html_len": 0, "blocked": False, "error": None, "attempt": attempt}
             try:
-                response = self.session.get(url, headers=HTTP_HEADERS, timeout=self.timeout, allow_redirects=True)
+                response = self.session.get(
+                    url, headers=HTTP_HEADERS,
+                    timeout=self.timeout if timeout is None else timeout,
+                    allow_redirects=True,
+                )
                 html_text = response.text or ""
                 meta.update({"status": response.status_code, "final_url": response.url, "elapsed_sec": round(time.time() - started, 2), "html_len": len(html_text), "blocked": is_blocked_html(html_text, response.url)})
+                if response.status_code == 429:
+                    meta["retry_after"] = getattr(response, "headers", {}).get("Retry-After")
                 last_meta, last_html = meta, html_text
                 if response.status_code == 200 or meta["blocked"] or response.status_code in (401, 403, 429):
                     return meta, html_text
@@ -459,6 +542,8 @@ class WalmartNextDataClient:
             response = requests.get(ZENROWS_API_URL, params=params, timeout=self.zenrows_timeout)
             html_text = response.text or ""
             meta.update({"status": response.status_code, "final_url": url, "elapsed_sec": round(time.time() - started, 2), "html_len": len(html_text), "blocked": is_blocked_html(html_text, response.url)})
+            if response.status_code == 429:
+                meta["retry_after"] = getattr(response, "headers", {}).get("Retry-After")
             if location_error:
                 meta["error"] = location_error
             return meta, html_text
@@ -514,6 +599,8 @@ class WalmartNextDataClient:
                 "html_len": len(response_text),
                 "blocked": is_blocked_html(response_text, response.url),
             })
+            if response.status_code == 429:
+                meta["retry_after"] = getattr(response, "headers", {}).get("Retry-After")
             try:
                 payload = response.json()
             except Exception as exc:
@@ -794,11 +881,21 @@ class WalmartNextDataClient:
                     return "product_id_mismatch"
         return "response_incomplete_or_mismatched"
 
-    def _fetch_next_data_with_render(self, url, direct_retries, use_zenrows, js_render_fallback, accept_response):
+    def _fetch_next_data_with_render(
+        self, url, direct_retries, use_zenrows, js_render_fallback, accept_response,
+        accept_direct_review,
+    ):
         attempts = []
         routes = []
+        is_review = urlparse(url).path.startswith("/reviews/")
+        trial_direct = is_review and not self.direct_enabled and accept_direct_review is not None
+        gate = getattr(self.renderer, "review_direct_gate", None) if trial_direct else None
+        if not isinstance(gate, ReviewDirectGate):
+            gate = None
         if self.direct_enabled:
             routes.append(("direct", lambda: self.fetch_direct_html(url, retries=direct_retries)))
+        elif trial_direct:
+            routes.append(("direct", lambda: self.fetch_direct_html(url, retries=0, timeout=5)))
         routes.append(("browser_render", lambda: self.renderer.fetch_html(url)))
         if use_zenrows:
             routes.append(("zenrows_static", lambda: self.fetch_zenrows_html(url, js_render=False)))
@@ -807,6 +904,11 @@ class WalmartNextDataClient:
         for index, (source, fetch) in enumerate(routes):
             started = time.monotonic()
             next_route = routes[index + 1][0] if index + 1 < len(routes) else "none"
+            review_gate = gate if source == "direct" else None
+            ticket = review_gate.start() if review_gate is not None else None
+            if review_gate is not None and ticket is None:
+                _transport_log(url, source, 0, None, "review_direct_paused", next_route, event="skip")
+                continue
             try:
                 meta, html_text = fetch()
                 meta = dict(meta) if isinstance(meta, dict) else {"error": "invalid response metadata"}
@@ -817,6 +919,8 @@ class WalmartNextDataClient:
             next_data = extract_next_data(html_text)
             usable = meta.get("content_valid") if source == "browser_render" else meta.get("status") == 200
             if not usable or meta.get("blocked") or not next_data:
+                if ticket is not None:
+                    review_gate.finish(ticket, item_id_from_url(url), meta, accepted=False)
                 reason = ("blocked" if meta.get("blocked") else
                           meta.get("error") or ("http_status" if not usable else "next_data_missing"))
                 # Metadata can originate from a provider; never log arbitrary text.
@@ -825,22 +929,30 @@ class WalmartNextDataClient:
                 _transport_log(url, source, time.monotonic() - started, meta.get("status"), reason.replace(" ", "_"), next_route,
                                error_class=meta.get("error_class"))
                 continue
+            incomplete_direct = False
             try:
                 valid = (self._usable_detail_or_review(url, next_data)
                          and (accept_response is None or accept_response(next_data)))
-            except (AttributeError, TypeError, ValueError):
+                if valid and trial_direct and source == "direct":
+                    incomplete_direct = not accept_direct_review(next_data)
+                    valid = not incomplete_direct
+            except (AttributeError, KeyError, TypeError, ValueError):
                 valid = False
+            if ticket is not None:
+                review_gate.finish(ticket, item_id_from_url(url), meta, accepted=valid)
             if not valid:
-                meta["error"] = "detail or review response incomplete or mismatched"
+                meta["error"] = ("direct review page incomplete or repeated" if incomplete_direct
+                                 else "detail or review response incomplete or mismatched")
+                reason = ("review_page_incomplete_or_repeated" if incomplete_direct
+                          else self._invalid_response_reason(url, next_data))
                 _transport_log(url, source, time.monotonic() - started, meta.get("status"),
-                               self._invalid_response_reason(url, next_data), next_route)
+                               reason, next_route)
                 continue
             if source == "browser_render":
                 meta.setdefault("location_zip", None)
                 if not self._verified_render_location(meta):
                     meta["location_verified"] = False
                 self._rendered_pages[url] = (meta, html_text)
-            is_review = urlparse(url).path.startswith("/reviews/")
             if source != "browser_render":
                 meta["location_zip"] = response_zip(next_data)
                 meta["location_verified"] = _response_location_confirmed(url, next_data)
@@ -863,9 +975,14 @@ class WalmartNextDataClient:
         use_zenrows=True,
         js_render_fallback=True,
         accept_response=None,
+        *,
+        accept_direct_review=None,
     ):
         if self.renderer is not None:
-            return self._fetch_next_data_with_render(url, direct_retries, use_zenrows, js_render_fallback, accept_response)
+            return self._fetch_next_data_with_render(
+                url, direct_retries, use_zenrows, js_render_fallback, accept_response,
+                accept_direct_review,
+            )
         attempts = []
         needs_location = not urlparse(url).path.startswith("/reviews/")
         disabled_note = "; automatic 11581 setup disabled (flow unverified)" if not _WALMART_LOCATION_FLOW_VERIFIED else ""

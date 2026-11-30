@@ -101,3 +101,6 @@ CLAUDE.md
 
 # Walmart TV failed DB-save snapshots (not log retention)
 /recovery/walmart_tv/
+/recovery/walmart_tv_batches/
+/walmart/tv/seleniumbase-venv/
+/walmart/tv/downloaded_files/
