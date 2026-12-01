@@ -97,6 +97,7 @@ set "BESTBUY_FINAL_OUTPUT_CSV=%BESTBUY_OUTPUT_ROOT%\final_output.csv"
 echo [notify] preflight email_notify started status=%BESTBUY_NOTIFY_STATUS% issue=%BESTBUY_NOTIFY_PREFLIGHT_ISSUE%
 echo [notify] preflight email_notify started status=%BESTBUY_NOTIFY_STATUS% issue=%BESTBUY_NOTIFY_PREFLIGHT_ISSUE% >> "%TASK_LOG%"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& python -m bestbuy.step16_email_notify 2>&1 | Tee-Object -FilePath '%TASK_LOG%' -Append; exit 0"
+if not "%BESTBUY_DB_LOAD_DRY_RUN%"=="1" python -X utf8 "%~dp0..\..\common\sea_telegram.py" "%~dp0." BestBuy "%CATEGORY%" "%~2" --step daily_lock --log "%TASK_LOG%"
 echo [notify] preflight email_notify completed
 echo [notify] preflight email_notify completed >> "%TASK_LOG%"
 exit /b 0

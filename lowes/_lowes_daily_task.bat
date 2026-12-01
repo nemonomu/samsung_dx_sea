@@ -13,7 +13,6 @@ if "%CATEGORY%"=="" set "CATEGORY=REF"
 set "CATEGORY=%CATEGORY:"=%"
 
 set "PARENT_LOG=%~2"
-set "PARENT_LOG=%PARENT_LOG:"=%"
 
 set "PYTHONUNBUFFERED=1"
 
@@ -71,8 +70,9 @@ echo elapsed_sec=%TASK_ELAPSED_SEC%
 echo task_log=%TASK_LOG%
 echo ==================================================
 
-if not "%PARENT_LOG%"=="" (
+if defined PARENT_LOG (
   echo Lowes %CATEGORY% finished exit_code=%EXIT_CODE% elapsed_sec=%TASK_ELAPSED_SEC% task_log=%TASK_LOG% >> "%PARENT_LOG%"
 )
 
+python -X utf8 "%~dp0..\common\sea_telegram.py" "%~dp0." "Lowe's" "%CATEGORY%" "%EXIT_CODE%" --log "%TASK_LOG%"
 exit /b %EXIT_CODE%
