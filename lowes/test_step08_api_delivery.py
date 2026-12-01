@@ -93,11 +93,11 @@ class CapturedDisplayTests(unittest.TestCase):
         node = washer()
         values, reason = display.api_display(node, FLAGS, NOW, RTF, observed_options())
         pickup, pickup_reason = display.pickup_display(node, STORE, FLAGS, NOW)
-        self.assertEqual((reason, pickup_reason), ('fast_delivery_title_not_verified', ''))
+        self.assertEqual((reason, pickup_reason), ('', ''))
         self.assertEqual(values | pickup, {
             'pick_up_availability': 'Pickup Ready by Mon, Sep 28 (Est.)',
             'delivery_availability': 'Delivery w/FREE Installation',
-            'fastest_delivery': '',
+            'fastest_delivery': 'Get it by Wed, Sep 23',
             'available_quantity_for_purchase_pickup': 91,
             'available_quantity_for_purchase_delivery': 14,
             'available_quantity_for_purchase_fastdelivery': '',
@@ -176,9 +176,25 @@ class CapturedDisplayTests(unittest.TestCase):
         node = washer()
         node['product'] = {'merchandisingHierarchy': {'productGroup': '517402'}}
         values, reason = display.api_display(node, FLAGS, NOW, RTF)
-        self.assertEqual(reason, 'fast_delivery_title_not_verified')
+        self.assertEqual(reason, '')
         self.assertEqual(values['delivery_availability'], 'Delivery w/FREE Installation')
-        self.assertEqual(values['fastest_delivery'], '')
+        self.assertEqual(values['fastest_delivery'], 'Get it by Wed, Sep 23')
+
+    def test_major_fast_truck_uses_appointment_before_consolidation_date(self):
+        node = washer()
+        fast = node['location']['itemInventory']['itemAvailList'][-1]
+        fast['itmConsolidationDate'] = '09-24-2026-04:00 UTC'
+        for appointment, expected, expected_reason in (
+            ('2026-09-23T07:00:00-04:00', 'Get it by Wed, Sep 23', ''),
+            ('', 'Get it by Thu, Sep 24', ''),
+            (None, '', 'missing_fasttruck_promise'),
+        ):
+            with self.subTest(appointment=appointment):
+                fast['itmConsolidationApptDate'] = appointment
+                if appointment is None:
+                    del fast['itmConsolidationDate']
+                values, reason = display.api_display(node, FLAGS, NOW, RTF)
+                self.assertEqual((values['fastest_delivery'], reason), (expected, expected_reason))
 
     def test_display_status_does_not_replace_card_eligibility(self):
         node = mini()
@@ -197,18 +213,16 @@ class SelectedOptionTests(unittest.TestCase):
                 self.assertEqual(values['fastest_delivery'], 'Get it Tomorrow')
                 self.assertEqual(values['delivery_availability'], 'Shipping Wed, Sep 23')
 
-    def test_fast_inventory_name_alone_cannot_prove_legacy_fast_header(self):
-        for kind in ('FAST_TRUCK', 'ExpeditedDelivery'):
-            node = washer()
-            node['additionalServices'] = False
-            node['location']['itemInventory']['itemAvailList'] = [
-                item(kind, 14, 1, itmConsolidationApptDate='2026-10-02T07:00:00-04:00')]
-            with self.subTest(kind=kind):
-                values, reason = display.api_display(node, FLAGS, NOW, NO_SERVICES)
-                self.assertEqual(values['fastest_delivery'], '')
-                self.assertEqual(reason, 'fast_delivery_title_not_verified')
-                self.assertEqual(values['delivery_availability'], 'Delivery Fri, Oct 2')
-                self.assertEqual(values['available_quantity_for_purchase_delivery'], 14)
+    def test_legacy_expedited_delivery_remains_unverified(self):
+        node = washer()
+        node['additionalServices'] = False
+        node['location']['itemInventory']['itemAvailList'] = [
+            item('ExpeditedDelivery', 14, 1, itmConsolidationApptDate='2026-10-02T07:00:00-04:00')]
+        values, reason = display.api_display(node, FLAGS, NOW, NO_SERVICES)
+        self.assertEqual(values['fastest_delivery'], '')
+        self.assertEqual(reason, 'fast_delivery_title_not_verified')
+        self.assertEqual(values['delivery_availability'], 'Delivery Fri, Oct 2')
+        self.assertEqual(values['available_quantity_for_purchase_delivery'], 14)
 
     def test_unverified_three_tile_title_remains_blank(self):
         for case in ('promotion', 'later_date', 'installation', 'unknown_flags', 'unavailable'):
@@ -287,7 +301,7 @@ class SelectedOptionTests(unittest.TestCase):
         self.assertEqual(values, {'pick_up_availability': 'Pickup Tomorrow',
                                   'available_quantity_for_purchase_pickup': 9})
 
-    def test_rdp_whirlpool_preserves_pickup_and_excludes_unverified_fast_date(self):
+    def test_rdp_whirlpool_preserves_pickup_and_uses_fast_truck_appointment(self):
         node = washer()
         node['location']['itemInventory']['itemAvailList'][0]['totalQty'] = 90
         options = observed_options()
@@ -295,23 +309,23 @@ class SelectedOptionTests(unittest.TestCase):
         now = datetime.fromisoformat('2026-09-22T05:19:21+00:00')
         values, reason = display.api_display(node, FLAGS, now, RTF, options)
         pickup, pickup_reason = display.pickup_display(node, STORE, FLAGS, now)
-        self.assertEqual((reason, pickup_reason), ('fast_delivery_title_not_verified', ''))
+        self.assertEqual((reason, pickup_reason), ('', ''))
         self.assertEqual(values | pickup, {
             'delivery_availability': 'Delivery w/FREE Installation',
-            'fastest_delivery': '',
+            'fastest_delivery': 'Get it by Wed, Sep 23',
             'available_quantity_for_purchase_delivery': 14,
             'available_quantity_for_purchase_fastdelivery': '',
             'pick_up_availability': 'Pickup Ready by Mon, Sep 28 (Est.)',
             'available_quantity_for_purchase_pickup': 90,
         })
 
-    def test_checked_option_cannot_bypass_fast_header_requirement(self):
+    def test_checked_option_cannot_override_fast_truck_appointment(self):
         node = washer()
         original = copy.deepcopy(node)
         for second in (False, True):
             values, reason = display.api_display(node, FLAGS, NOW, RTF, observed_options(second))
-            self.assertEqual(reason, 'fast_delivery_title_not_verified')
-            self.assertEqual(values['fastest_delivery'], '')
+            self.assertEqual(reason, '')
+            self.assertEqual(values['fastest_delivery'], 'Get it by Wed, Sep 23')
             self.assertEqual(values['available_quantity_for_purchase_delivery'], 14)
             self.assertEqual(values['available_quantity_for_purchase_fastdelivery'], '')
         self.assertEqual(node, original)
@@ -362,13 +376,13 @@ class SelectedOptionTests(unittest.TestCase):
 
 
 class ServiceAndCollectorTests(unittest.TestCase):
-    def test_collector_and_row_preserve_only_verified_fast_card_dates(self):
+    def test_collector_and_row_preserve_fast_card_and_fast_truck_dates(self):
         for category in ('REF', 'LDY'):
-            for node, expected in ((mini(), 'Get it Tomorrow'), (washer(), '')):
+            for node, expected in ((mini(), 'Get it Tomorrow'), (washer(), 'Get it by Wed, Sep 23')):
                 with self.subTest(category=category, expected=expected):
                     namespace = parser_functions(category)
                     namespace['run_xhr_get'] = lambda *args, **kwargs: rdp_service_response()
-                    namespace['api_display'] = lambda node, flags, services=None: display.api_display(node, flags, NOW, services)
+                    namespace['api_display'] = lambda node, flags, **kwargs: display.api_display(node, flags, NOW, **kwargs)
                     namespace['pickup_display'] = lambda node, store, flags: display.pickup_display(node, store, flags, NOW)
                     namespace['print'] = lambda *args, **kwargs: None
                     response = {'status': 200, 'body': json.dumps({'productDetails': {'sample': node}, 'storeDetails': STORE})}
@@ -382,9 +396,9 @@ class ServiceAndCollectorTests(unittest.TestCase):
         selection, reason = display.service_selection(rdp_service_response())
         self.assertEqual((selection, reason), (RTF, ''))
         values, reason = display.api_display(washer(), FLAGS, NOW, selection)
-        self.assertEqual(reason, 'fast_delivery_title_not_verified')
+        self.assertEqual(reason, '')
         self.assertEqual(values['delivery_availability'], 'Delivery w/FREE Installation')
-        self.assertEqual(values['fastest_delivery'], '')
+        self.assertEqual(values['fastest_delivery'], 'Get it by Wed, Sep 23')
         self.assertNotIn('$43.48', json.dumps(values))
 
     def test_collector_uses_verified_guest_default_selection_without_dom(self):
@@ -394,17 +408,17 @@ class ServiceAndCollectorTests(unittest.TestCase):
             calls.append((path, kwargs.get('headers')))
             return rdp_service_response()
         namespace['run_xhr_get'] = get
-        namespace['api_display'] = lambda node, flags, services=None: display.api_display(node, flags, NOW, services)
+        namespace['api_display'] = lambda node, flags, **kwargs: display.api_display(node, flags, NOW, **kwargs)
         namespace['pickup_display'] = lambda node, store, flags: display.pickup_display(node, store, flags, NOW)
         response = {'status': 200, 'body': json.dumps({'productDetails': {'sample': washer()}, 'storeDetails': STORE})}
         evidence = json.loads(namespace['collect_fulfillment_display'](None, 'sample', response, '0289', {})['body'])
-        self.assertEqual(evidence['status'], 'partial')
-        self.assertEqual(evidence['reason'], 'fast_delivery_title_not_verified')
+        self.assertEqual(evidence['status'], 'ok')
+        self.assertEqual(evidence['reason'], '')
         self.assertEqual(evidence['source'], 'api')
         self.assertEqual(evidence['values'], {
             'pick_up_availability': 'Pickup Ready by Mon, Sep 28 (Est.)',
             'delivery_availability': 'Delivery w/FREE Installation',
-            'fastest_delivery': '',
+            'fastest_delivery': 'Get it by Wed, Sep 23',
             'available_quantity_for_purchase_pickup': 91,
             'available_quantity_for_purchase_delivery': 14,
             'available_quantity_for_purchase_fastdelivery': '',

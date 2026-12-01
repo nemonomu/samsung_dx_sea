@@ -22,7 +22,7 @@ def parser_functions(category='REF'):
     names = {
         '_format_lead_date', '_fulfillment_slot', '_slot_text', '_slot_qty',
         'parse_productdetail',
-        'build_row', 'has_body', 'collect_fulfillment_display', 'fetch_sku',
+        'build_row', 'has_body', 'collect_fulfillment_display', 'fetch_sku', 'log_delivery_gap',
         'response_problem', 'request_with_retry', 'review_total_results_from_body',
     }
     functions = [node for node in tree.body if isinstance(node, ast.FunctionDef) and node.name in names]
@@ -417,6 +417,52 @@ class DisplayIntegrationTests(unittest.TestCase):
         src = dict.fromkeys((*display.FIELDS, 'pick_up_availability', 'available_quantity_for_purchase_pickup'), 'OLD')
         row = namespace['build_row'](src, 'sample', responses)
         self.assertTrue(all(row[k] == '' for k in src))
+
+    def test_delivery_gap_reports_final_values_and_raw_dates_without_extra_requests(self):
+        ns = parser_functions()
+        lines = []
+        ns['print'] = lines.append
+        for case in ('label_missing', 'quantity_missing', 'both_missing', 'complete'):
+            with self.subTest(case=case):
+                node = delivery_product()
+                slot = node['location']['itemInventory']['itemAvailList'][1]
+                if case == 'label_missing':
+                    slot['totalQty'] = 0
+                    slot['itmConsolidationApptDate'] = None
+                    slot['itmConsolidationDate'] = ''
+                if case == 'quantity_missing':
+                    del slot['totalQty']
+                detail = {'status': 200, 'body': json.dumps({'productDetails': {'sample': node}})}
+                responses = {'productdetail': detail}
+                if case == 'both_missing':
+                    detail.update(status=403, problem='http_403')
+                else:
+                    responses['fulfillment_display'] = ns['collect_fulfillment_display'](
+                        None, 'sample', detail, '0289', {})
+                row = ns['build_row']({}, 'sample', responses, serving_store='0289')
+                lines.clear()
+                ns['log_delivery_gap'](row, responses)
+                if case == 'complete':
+                    self.assertEqual(lines, [])
+                    continue
+                self.assertEqual(len(lines), 1)
+                event = json.loads(lines[0].removeprefix('[delivery_gap] '))
+                self.assertEqual(event['case'], case)
+                if case == 'label_missing':
+                    self.assertEqual(event['available_quantity_for_purchase_delivery'], 0)
+                    self.assertIsNone(event['options'][1]['itmConsolidationApptDate'])
+                    self.assertEqual(event['options'][1]['itmConsolidationDate'], '')
+                elif case == 'quantity_missing':
+                    self.assertNotIn('totalQty', event['options'][1])
+                    self.assertEqual(event['delivery_date_field'], 'itmConsolidationApptDate')
+                else:
+                    self.assertEqual(event['services_request'], 'skipped_productdetail_failed')
+                for zip_code, category in [('60622', 'REF'), ('10010', 'TV')]:
+                    lines.clear()
+                    ns.update(ZIP=zip_code, lowes_product_type=lambda: category)
+                    ns['log_delivery_gap'](row, responses)
+                    self.assertEqual(lines, [])
+                ns.update(ZIP='10010', lowes_product_type=lambda: 'REF')
 
 
 if __name__ == '__main__':

@@ -16,6 +16,7 @@ from .step00_fulfillment_graphql import (
     FULFILLMENT_ENDPOINT,
     fulfillment_url,
     fulfillment_variables,
+    node_sku,
     parse_fulfillment_response,
     request_cost,
     zenrows_params,
@@ -340,6 +341,97 @@ def browser_fetch_fulfillment(target_url):
     }
 
 
+def preview_response_row(options, section, sku, request, availability_key=None):
+    rows = options.get(section)
+    if not isinstance(rows, list):
+        return {}
+    location = request["buttonState"]
+    matches = []
+    for row in rows:
+        if not isinstance(row, dict) or node_sku(row) != sku:
+            continue
+        if any(
+            row.get(key) is not None and str(row[key]) != location[key]
+            for key in ("destinationZipCode", "storeId")
+        ):
+            continue
+        if row.get("condition") not in (None, request["condition"]):
+            continue
+        entries = row.get(availability_key) if availability_key else [row]
+        if isinstance(entries, list):
+            matches.extend(
+                entry for entry in entries
+                if isinstance(entry, dict)
+                and entry.get("condition") in (None, request["condition"])
+            )
+    return matches[0] if len(matches) == 1 else {}
+
+
+def log_fulfillment_preview(chunk, variables, response, values, status, attempt):
+    if CATEGORY not in {"TV", "REF", "LDY"}:
+        return
+    request = variables["fulfillmentOptionsInput"]
+    data = response.get("data") if isinstance(response, dict) else None
+    options = data.get("fulfillmentOptions") if isinstance(data, dict) else None
+    context = {
+        "category": CATEGORY,
+        "zip": request["buttonState"]["destinationZipCode"],
+        "store": request["buttonState"]["storeId"],
+        "condition": request["condition"],
+        "attempt": attempt,
+    }
+    prefix = "[availability_backfill:preview]"
+    if status != 200 or not isinstance(options, dict) or response.get("errors"):
+        record = {**context, "skus": chunk, "status": status, "result": "response_unverified"}
+        print(prefix, json.dumps(record), flush=True)
+        return
+
+    for sku in chunk:
+        delivery = preview_response_row(options, "deliveryDetails", sku, request, "deliveryAvailability")
+        shipping = preview_response_row(options, "shippingDetails", sku, request, "shippingAvailability")
+        button = preview_response_row(options, "buttonStates", sku, request)
+        current = {field: values.get(sku, {}).get(field) or None for field in ACTIVE_AVAILABILITY_FIELDS}
+        preview = current.copy()
+        # Only explicit API nulls support these candidates. Missing keys are unknown.
+        active = button.get("buttonState") in ("ADD_TO_CART", "CHECK_STORES")
+        if active and delivery.get("deliveryEligible") is True and delivery.get("deliverySlots", "missing") is None:
+            if (
+                delivery.get("deliverable") is True
+                and delivery.get("forceSkipScheduling") is True
+                and delivery.get("forceSkipSchedulingReasonCode") == "LONG_LEAD_TIME"
+                and not current["delivery_availability"]
+            ):
+                preview["delivery_availability"] = "Schedule delivery in checkout"
+            elif delivery.get("deliverable") is False:
+                if shipping.get("shippingEligible") is False and not current["delivery_availability"]:
+                    preview["delivery_availability"] = "Delivery unavailable"
+                elif (
+                    CATEGORY == "TV" and not current["fastest_delivery"]
+                    and shipping.get("shippingEligible") is True
+                    and shipping.get("customerLOSGroup", "missing") is None
+                    and shipping.get("promiseByStreetDate", "missing") is None
+                ):
+                    preview["fastest_delivery"] = "Shipping unavailable"
+
+        evidence = {}
+        for row, keys in (
+            (button, ("buttonState", "displayText", "secondaryDisplayText")),
+            (delivery, ("deliveryEligible", "deliverable", "deliverySlots", "backordered",
+                        "forceSkipScheduling", "forceSkipSchedulingReasonCode")),
+            (shipping, ("shippingEligible", "customerLOSGroup", "promiseByStreetDate")),
+        ):
+            for key in keys:
+                if key in row:
+                    value = row[key]
+                    evidence[key] = {"count": len(value)} if isinstance(value, list) else value
+        record = {
+            **context, "sku": sku, "current": current, "preview": preview,
+            "matched": {"delivery": bool(delivery), "shipping": bool(shipping), "button": bool(button)},
+            "evidence": evidence,
+        }
+        print(prefix, json.dumps(record), flush=True)
+
+
 def fetch_chunk(client, chunk, chunk_dir):
     chunk_dir.mkdir(parents=True, exist_ok=True)
     variables = fulfillment_variables(chunk, context="PLP")
@@ -394,6 +486,11 @@ def fetch_chunk(client, chunk, chunk_dir):
         )
     values = parse_fulfillment_response(response_json)
     errors = response_json.get("errors") if isinstance(response_json, dict) else None
+    try:
+        log_fulfillment_preview(chunk, variables, response_json, values, status_code, chunk_dir.name)
+    except Exception as exc:
+        # Diagnostics must not turn a successful collection into a retry.
+        print(f"[availability_backfill:preview_error] skus={chunk} error={type(exc).__name__}", flush=True)
     return {
         "status_code": status_code,
         "elapsed_seconds": elapsed,
