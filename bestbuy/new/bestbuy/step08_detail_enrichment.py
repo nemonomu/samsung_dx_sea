@@ -90,6 +90,9 @@ BROWSER_GRAPHQL_WAIT_SECONDS = max(
     float(os.getenv("BESTBUY_DETAIL_BROWSER_GRAPHQL_WAIT_SECONDS", "8")),
 )
 BROWSER_GRAPHQL_JS_TIMEOUT = max(1, int(os.getenv("BESTBUY_DETAIL_BROWSER_GRAPHQL_JS_TIMEOUT", "120")))
+# Set only while the REF/LDY collection coordinator owns recovery.
+BROWSER_GRAPHQL_RECOVERY_MANAGED = False
+BROWSER_GRAPHQL_RECOVERY_REMAINING = None
 BROWSER_GRAPHQL_HEADLESS = env_bool("BESTBUY_DETAIL_BROWSER_GRAPHQL_HEADLESS", "1")
 BROWSER_GRAPHQL_LOCAL_PORT = env_int("BESTBUY_DETAIL_BROWSER_GRAPHQL_LOCAL_PORT", "0")
 # A peer-side HTTP/2 stream reset does not necessarily kill the browser session.
@@ -1750,6 +1753,7 @@ def open_detail_browser_page():
     global BROWSER_GRAPHQL_PAGE, BROWSER_GRAPHQL_META
     if BROWSER_GRAPHQL_PAGE is not None:
         return BROWSER_GRAPHQL_PAGE
+    detail_recovery_timeout(1)  # Do not start another browser after the coordinator deadline.
     base_name = detail_browser_base_name()
     process_name = (
         base_name
@@ -1779,6 +1783,7 @@ def open_detail_browser_page():
             "browser_recovery_profile_generation": BROWSER_GRAPHQL_RECOVERY_PROFILE_GENERATION,
         }
     )
+    detail_recovery_timeout(1)  # Process startup itself is controlled by the browser backend.
     return BROWSER_GRAPHQL_PAGE
 
 
@@ -1803,6 +1808,15 @@ def recreate_detail_browser_page(*, fresh_profile=False):
     return open_detail_browser_page()
 
 
+def detail_recovery_timeout(timeout):
+    if BROWSER_GRAPHQL_RECOVERY_MANAGED and BROWSER_GRAPHQL_RECOVERY_REMAINING is not None:
+        remaining = BROWSER_GRAPHQL_RECOVERY_REMAINING()
+        if remaining <= 0:
+            raise DetailBrowserUnavailable("detail_transport_recovery_time_limit")
+        return min(timeout, remaining)
+    return timeout
+
+
 def read_detail_browser_state(page=None, timeout=None):
     page = page or BROWSER_GRAPHQL_PAGE
     if page is None:
@@ -1818,7 +1832,7 @@ def read_detail_browser_state(page=None, timeout=None):
         "readyState:String(document.readyState||''),title:String(document.title||''),"
         "bodyText:String(document.body?document.body.innerText:'').slice(0,1200)"
         "});",
-        timeout=js_timeout,
+        timeout=detail_recovery_timeout(js_timeout),
     )
     if isinstance(raw, dict):
         state = dict(raw)
@@ -1857,7 +1871,7 @@ def bootstrap_pdp_url(browser_url, expected_sku):
 
 def navigate_detail_browser(url, stage, timeout=None):
     timeout = BROWSER_BOOTSTRAP_TIMEOUT_SECONDS if timeout is None else max(1.0, float(timeout))
-    navigation_result = BROWSER_GRAPHQL_PAGE.get(url, timeout=timeout)
+    navigation_result = BROWSER_GRAPHQL_PAGE.get(url, timeout=detail_recovery_timeout(timeout))
     if navigation_result is not False:
         return navigation_result
     try:
@@ -1933,7 +1947,7 @@ def wait_for_detail_browser_state(
     timeout=None,
 ):
     timeout = BROWSER_BOOTSTRAP_TIMEOUT_SECONDS if timeout is None else max(0.1, float(timeout))
-    deadline = time.monotonic() + timeout
+    deadline = time.monotonic() + detail_recovery_timeout(timeout)
     last_state = {}
     last_error = ""
     while time.monotonic() < deadline:
@@ -2066,7 +2080,7 @@ def commit_detail_browser_session(state, session_kind):
             ),
             flush=True,
         )
-        time.sleep(BROWSER_GRAPHQL_WAIT_SECONDS)
+        time.sleep(detail_recovery_timeout(BROWSER_GRAPHQL_WAIT_SECONDS))
         settled_state = read_detail_browser_state(timeout=BROWSER_BOOTSTRAP_JS_TIMEOUT_SECONDS)
         expected_sku = browser_url_sku(state.get("href", "")) if session_kind == "pdp" else ""
         settled_error = detail_browser_state_error(
@@ -2216,6 +2230,8 @@ def ensure_detail_browser_session(browser_url, expected_sku="", *, require_pdp=T
         ("restart", False),
         ("fresh_profile", True),
     )
+    if BROWSER_GRAPHQL_RECOVERY_MANAGED:
+        attempts = attempts[:1]
     last_exc = None
     for attempt, (action, fresh_profile) in enumerate(attempts, 1):
         print(
@@ -2275,7 +2291,7 @@ def fetch_detail_browser_graphql_envelope(payload):
     envelope = browser_fetch_graphql(
         BROWSER_GRAPHQL_PAGE,
         payload,
-        timeout=BROWSER_GRAPHQL_JS_TIMEOUT,
+        timeout=detail_recovery_timeout(BROWSER_GRAPHQL_JS_TIMEOUT),
     )
     if not isinstance(envelope, dict):
         raise RuntimeError(f"browser fetch returned invalid envelope: {type(envelope).__name__}")
@@ -2342,9 +2358,10 @@ def browser_graphql_post(payload, referer_url, expected_sku=""):
                     last_exc = retry_exc
                     envelope = None
             if envelope is None:
-                BROWSER_GRAPHQL_CURRENT_URL = ""
-                BROWSER_GRAPHQL_SESSION_READY = False
-                BROWSER_GRAPHQL_SESSION_KIND = ""
+                if not BROWSER_GRAPHQL_RECOVERY_MANAGED:
+                    BROWSER_GRAPHQL_CURRENT_URL = ""
+                    BROWSER_GRAPHQL_SESSION_READY = False
+                    BROWSER_GRAPHQL_SESSION_KIND = ""
                 raise DetailBrowserUnavailable(
                     f"BestBuy browser GraphQL transport unavailable after {len(recoveries)} recoveries: {last_exc}"
                 ) from last_exc
@@ -3506,7 +3523,16 @@ def review20_payload(html_text):
     payload["query"] = payload["query"].replace("reviews(filter:{pageSize:5})", "reviews(filter:{pageSize:20})")
     payload["query"] = ensure_recommended_percent_query(payload.get("query") or "")
     payload["query"] = ensure_dotcom_display_status_query(payload.get("query") or "")
+    payload["query"] = ensure_review_total_results_query(payload["query"])
     return payload
+
+
+def ensure_review_total_results_query(query):
+    return re.sub(
+        r"(reviews\s*\([^)]*\)\s*\{)(?!\s*totalResults\b)",
+        r"\1totalResults ",
+        query,
+    )
 
 
 def ensure_recommended_percent_query(query):
@@ -3543,7 +3569,7 @@ PRODUCT_SCHEMA_REVIEW20_QUERY = (
     "reviewInfo{averageRating reviewCount recommendedPercent}"
     "specificationGroups{specifications{displayName value}}"
     "buyingOptions{description pdpUrl skuId type product{price(input:{salesChannel:$salesChannel}){customerPrice}}}"
-    "reviews(filter:{pageSize:20}){results{rating title text userNickname}}}}"
+    "reviews(filter:{pageSize:20}){totalResults results{rating title text userNickname}}}}"
 )
 
 
@@ -4082,6 +4108,7 @@ def review20_payload_for_sku(sku):
     payload["query"] = payload["query"].replace("reviews(filter:{pageSize:5})", "reviews(filter:{pageSize:20})")
     payload["query"] = ensure_recommended_percent_query(payload.get("query") or "")
     payload["query"] = ensure_dotcom_display_status_query(payload.get("query") or "")
+    payload["query"] = ensure_review_total_results_query(payload["query"])
     return payload
 
 
@@ -4299,7 +4326,7 @@ def fetch_detail(client, target):
                     )
                 review_count = review_result_count_from_json(review_response_json)
                 review_text_count = review_text_count_from_json(review_response_json)
-                expected_text_count = expected_review_text_count(target, sku)
+                expected_text_count = expected_review_text_count(target, sku, review_response_json)
                 review_ok = (
                     success
                     and review_count is not None
@@ -4728,7 +4755,7 @@ def fetch_detail_sku_batch(client, targets, force_retry=False, max_batch_attempt
                 )
             review_count = review_result_count_from_json(review_response_json)
             review_text_count = review_text_count_from_json(review_response_json)
-            expected_text_count = expected_review_text_count(target, sku)
+            expected_text_count = expected_review_text_count(target, sku, review_response_json)
             review_ok = (
                 success
                 and review_count is not None
@@ -4894,7 +4921,7 @@ def review_meta_needs_detail_batch_refill(target, sku):
         return False
     if not review_success(sku):
         return True
-    expected_text_count = min(expected_count, MAX_REVIEW_TEXTS)
+    expected_text_count = expected_review_text_count(target, sku)
     return not review_text_count_is_sufficient(review20_text_count(sku), expected_text_count)
 
 
@@ -4994,7 +5021,6 @@ def fetch_review20(client, target, force_retry=False, retry_label=""):
             continue
         review_count = 0
         review_text_count = 0
-        expected_text_count = expected_review_text_count(target, sku)
         error = ""
         if not response_json and transport != "browser_graphql":
             try:
@@ -5008,6 +5034,7 @@ def fetch_review20(client, target, force_retry=False, retry_label=""):
             review_text_count = text_count if text_count is not None else 0
             if response_json.get("errors"):
                 error = json.dumps(response_json.get("errors"), ensure_ascii=False, separators=(",", ":"))
+        expected_text_count = expected_review_text_count(target, sku, response_json)
         has_review_list = review_result_count_from_json(response_json) is not None
         enough_review_text = review_text_count_is_sufficient(review_text_count, expected_text_count)
         success = detail_status_code_int(response_status) == 200 and has_review_list and enough_review_text
@@ -5157,7 +5184,7 @@ def fetch_review20_batch(client, targets):
         item_text = json.dumps(item_json, ensure_ascii=False) if item_json else text
         review_count = 0
         review_text_count = 0
-        expected_text_count = expected_review_text_count(target, sku)
+        expected_text_count = expected_review_text_count(target, sku, item_json)
         item_error = error
         if item_json:
             count = review_result_count_from_json(item_json)
@@ -6093,11 +6120,65 @@ def expected_review_count(target, sku=None):
     return max(counts) if counts else None
 
 
-def expected_review_text_count(target, sku=None):
+def review_count_validation(target, sku=None, response_json=None):
+    """Rescue a short unfiltered review list only when its own total verifies it.
+
+    reviewInfo.reviewCount can differ from the written review list's total.
+    Keep that count unless a short list exactly satisfies the
+    independently returned reviews.totalResults (up to our text limit).
+    """
     count = expected_review_count(target, sku)
-    if count is None:
-        return None
-    return min(max(0, count), MAX_REVIEW_TEXTS)
+    if response_json is None:
+        response_json = read_json(review_paths(sku)["response_json"]) if sku else {}
+    response_json = response_json if isinstance(response_json, dict) else {}
+    data = response_json.get("data")
+    product = data.get("productBySkuId") if isinstance(data, dict) else {}
+    product = product if isinstance(product, dict) else {}
+    same_sku = bool(sku) and str(product.get("skuId") or "") == str(sku)
+    review_info = product.get("reviewInfo")
+    review_info = review_info if isinstance(review_info, dict) else {}
+    response_count = review_count_number(review_info.get("reviewCount")) if same_sku else None
+    if response_count == 0:
+        count = 0
+    elif response_count is not None:
+        count = max(count or 0, response_count)
+    expected = min(max(0, count), MAX_REVIEW_TEXTS) if count is not None else None
+    reviews = product.get("reviews") or {}
+    total = reviews.get("totalResults") if isinstance(reviews, dict) else None
+    # Do not coerce malformed, negative, boolean, or fractional totals to counts.
+    total = total if type(total) is int and total >= 0 else None
+    results = reviews.get("results") if isinstance(reviews, dict) else None
+    results = results if isinstance(results, list) and all(isinstance(r, dict) for r in results) else None
+    actual = review_text_count_from_reviews(results)
+    syndicated = is_external_review_source(target, review_info) or any(
+        review.get("syndicationSource") for review in results or [] if isinstance(review, dict)
+    )
+    corrected = bool(
+        same_sku and not response_json.get("errors") and not syndicated
+        and expected is not None and actual is not None and actual < expected
+        and total is not None and isinstance(results, list)
+        and len(results) == actual == min(total, MAX_REVIEW_TEXTS)
+    )
+    return {
+        "review_count_original": count,
+        "review_total_results": total,
+        "review_text_count_returned": actual,
+        "review_text_count_expected": min(total, MAX_REVIEW_TEXTS) if corrected else expected,
+        "review_count_corrected": corrected,
+    }
+
+
+def expected_review_text_count(target, sku=None, response_json=None):
+    return review_count_validation(target, sku, response_json)["review_text_count_expected"]
+
+
+def apply_verified_review_count(row, target, sku):
+    validation = review_count_validation(target, sku)
+    if validation["review_count_corrected"]:
+        count = int_commas(validation["review_total_results"])
+        row["count_of_reviews"] = count
+        row["count_of_star_ratings"] = count
+    return row
 
 
 def review20_text_count(sku):
@@ -6177,7 +6258,7 @@ def review_needs_retry(target):
         return expected_count is None or expected_count > 0
     if expected_count in (None, 0):
         return False
-    expected_text_count = min(expected_count, MAX_REVIEW_TEXTS)
+    expected_text_count = expected_review_text_count(target, sku)
     if not review_text_count_is_sufficient(review20_text_count(sku), expected_text_count):
         return True
     return False
@@ -6579,7 +6660,7 @@ def output_row(target):
             row[field] = ""
     for field, value in selector_values.items():
         row.setdefault(field, value)
-    return row
+    return apply_verified_review_count(row, target, sku)
 
 
 def build_outputs(targets):
