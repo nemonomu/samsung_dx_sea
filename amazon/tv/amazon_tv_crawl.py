@@ -64,6 +64,7 @@ from amazon.tv.amazon_tv_dt_update import AmazonTVDetailUpdateCrawler
 from amazon.tv.amazon_tv_cart_price import build_cart_price_report_lines
 from common.base_crawler import BaseCrawler
 from common.alert_hhp_monitor import format_elapsed_time
+from common.sea_telegram import send as send_telegram
 from config import EMAIL_CONFIG
 
 # 리뷰 수집률이 이 비율 미만이면 auto recovery 실행 (STEP 4).
@@ -228,6 +229,22 @@ def build_amazon_tv_email_report(crawl_results, detail_report, log_file, elapsed
                 f"landing_url={landing_url}"
             )
     return '\n'.join(lines) + '\n', severity
+
+
+def notify_amazon_tv_telegram(batch_id, severity, log_file, results):
+    labels = {'warning': ('🟠', '수집 경고'), 'sos': ('🔴', '수집 오류')}
+    icon, status = labels.get(severity, ('🟢', '실행 완료'))
+    lines = [f"{icon} [미국 Amazon TV] {status}", "", f"• 배치: {batch_id}"]
+    for stage, title in (('main', 'MAIN'), ('bsr', 'BSR'), ('detail', '상세')):
+        result = results.get(stage)
+        if isinstance(result, dict):
+            state = '완료' if result.get('success') else '실패'
+            lines.append(f"• {title}: {state} ({result.get('records', 0)}건)")
+        elif result == 'skipped':
+            lines.append(f"• {title}: 미실행")
+    lines.extend(("", f"📄 로그: {log_file}"))
+    message = "\n".join(lines)
+    print(f"[TELEGRAM] {send_telegram(os.path.dirname(__file__), message)}")
 
 
 def send_amazon_tv_email_report(subject, body):
@@ -525,6 +542,7 @@ class AmazonTVIntegratedCrawler:
                 if k != 'review_recovery'
                 and isinstance(r, dict) and r.get('success') is True
             )
+            notify_amazon_tv_telegram(self.batch_id, severity, log_file, crawl_results)
             return success_count > 0
 
         except Exception as e:
@@ -548,6 +566,7 @@ class AmazonTVIntegratedCrawler:
                 subject = 'SOS ' + subject
             elif severity == 'warning':
                 subject = 'WARNING ' + subject
+            notify_amazon_tv_telegram(self.batch_id, severity, log_file, crawl_results)
             send_amazon_tv_email_report(subject, body)
 
             # 예외 발생 시에도 로깅 종료

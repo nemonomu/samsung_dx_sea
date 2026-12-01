@@ -18,5 +18,6 @@ if "%~1"=="" (
     "%DRYER_PYTHON%" -B -m bestbuy.step17_dryer %*
 )
 set "DRYER_EXIT=%ERRORLEVEL%"
+"%DRYER_PYTHON%" -X utf8 "%~dp0..\..\common\sea_telegram.py" "%~dp0." BestBuy DRYER "%DRYER_EXIT%"
 popd
 endlocal & exit /b %DRYER_EXIT%

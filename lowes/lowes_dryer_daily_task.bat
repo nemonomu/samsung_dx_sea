@@ -11,5 +11,6 @@ echo Lowe's dryer: ZIP=10010. Table, limits and run path appear in the runtime l
 python -u -m lowes.lowes_dryer %*
 set "DRYER_EXIT_CODE=%ERRORLEVEL%"
 echo Dryer finished: exit=%DRYER_EXIT_CODE% [0=complete 2=partial failure 1=failed 130=interrupted]
+python -X utf8 "%~dp0..\common\sea_telegram.py" "%~dp0." "Lowe's" DRYER "%DRYER_EXIT_CODE%" --partial-code 2
 popd
 exit /b %DRYER_EXIT_CODE%

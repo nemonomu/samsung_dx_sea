@@ -123,7 +123,7 @@ echo BestBuy %CATEGORY% full run completed
 echo log=%LOG_FILE%
 echo ==================================================
 echo BestBuy %CATEGORY% full run completed >> "%LOG_FILE%"
-call :notify "success" "" ""
+call :notify "success" "" "" 0
 exit /b 0
 
 :run_step
@@ -164,13 +164,14 @@ if "%RUN_INTERRUPTED%"=="1" goto :interrupted
 echo.
 echo BestBuy %CATEGORY% full run failed. See log: %LOG_FILE%
 echo BestBuy %CATEGORY% full run failed >> "%LOG_FILE%"
-call :notify "failed" "%FAILED_STEP_NAME%" "%FAILED_STEP%"
+call :notify "failed" "%FAILED_STEP_NAME%" "%FAILED_STEP%" "%STEP_EXIT%"
 exit /b 1
 
 :interrupted
 echo.
 echo [interrupt] BestBuy %CATEGORY% full run stopped by Ctrl+C. Remaining steps skipped.
 echo [interrupt] BestBuy %CATEGORY% full run stopped by Ctrl+C. Remaining steps skipped. >> "%LOG_FILE%"
+call :notify_telegram 130
 exit /b 130
 
 :notify
@@ -182,6 +183,11 @@ echo.
 echo [notify] email_notify started status=%BESTBUY_NOTIFY_STATUS%
 echo [notify] email_notify started status=%BESTBUY_NOTIFY_STATUS% >> "%LOG_FILE%"
 powershell -NoProfile -ExecutionPolicy Bypass -Command "& python -m bestbuy.step16_email_notify 2>&1 | Tee-Object -FilePath '%LOG_FILE%' -Append; exit 0"
+call :notify_telegram "%~4" "%~2"
 echo [notify] email_notify completed
 echo [notify] email_notify completed >> "%LOG_FILE%"
+exit /b 0
+
+:notify_telegram
+if not "%BESTBUY_DB_LOAD_DRY_RUN%"=="1" python -X utf8 "%~dp0..\..\common\sea_telegram.py" "%~dp0." BestBuy "%CATEGORY%" "%~1" --step "%~2" --batch "%BESTBUY_BATCH_ID%" --log "%LOG_FILE%"
 exit /b 0
