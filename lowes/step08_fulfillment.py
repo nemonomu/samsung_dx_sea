@@ -327,14 +327,14 @@ def _candidate_display(node, flags=None, now=None, services=None):
             return ''
         return display_quantity(max(values))
 
-    def calendar(slot, kind):
+    def calendar(slot, kind, *, relative=True):
         if kind == 'parcel':
             value = promise_date(slot, parcel=True)
         elif kind in ('delivery', 'fasttruck'):
             value = slot.get('itmConsolidationApptDate') or slot.get('itmConsolidationDate')
         else:
             value = promise_date(slot)
-        label = date_label(value, now=now, relative=True)
+        label = date_label(value, now=now, relative=relative)
         if not label:
             issues.append('missing_' + kind + '_promise')
             return ''
@@ -401,9 +401,11 @@ def _candidate_display(node, flags=None, now=None, services=None):
                 label = calendar(chosen, kind)
                 if label:
                     result['delivery_availability'] = 'Delivery ' + label
-            # FAST_TRUCK/ExpeditedDelivery inventory does not prove that the
-            # legacy header says FAST Delivery to rather than Delivery to.
-            if kind in ('fasttruck', 'expediteddelivery'):
+            if major and kind == 'fasttruck':
+                label = calendar(chosen, kind, relative=False)
+                if label:
+                    result['fastest_delivery'] = 'Get it by ' + label
+            elif kind in ('fasttruck', 'expediteddelivery'):
                 issues.append('fast_delivery_title_not_verified')
     return result, ';'.join(dict.fromkeys(issues))
 
@@ -437,10 +439,9 @@ def selected_delivery_text(options):
 
 
 def api_display(node, flags=None, now=None, services=None, delivery_options=None):
-    """Use only verified FAST Delivery card dates for fastest_delivery.
+    """Use the selected FAST_TRUCK appointment or verified Fast Delivery card date.
 
-    Keep delivery_options for call compatibility. A checked option carries no
-    header evidence and must neither populate nor overwrite a FAST card date.
+    Keep delivery_options for call compatibility. Dates come from the API.
     """
     return _candidate_display(node, flags, now, services)
 
