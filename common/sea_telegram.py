@@ -1,9 +1,12 @@
 """Read a crawler's local Telegram settings and send one bounded notification."""
 import argparse
 import json
+import os
 import re
+import ssl
+import subprocess
 from pathlib import Path
-from urllib.error import HTTPError
+from urllib.error import HTTPError, URLError
 from urllib.parse import urlencode
 from urllib.request import Request, urlopen
 
@@ -28,6 +31,21 @@ def local_credentials(folder):
     return {"token": token, "chat_id": chat_id}
 
 
+def _send_with_windows_curl(request):
+    curl = Path(os.environ["SystemRoot"]) / "System32" / "curl.exe"
+    # The URL contains the bot token. Pass it through stdin to keep it out of process arguments.
+    config = (
+        f'url = "{request.full_url}"\n'
+        'header = "Content-Type: application/x-www-form-urlencoded"\n'
+        f'data-binary = "{request.data.decode("ascii")}"\n'
+    )
+    result = subprocess.run(
+        [str(curl), "--disable", "--config", "-", "--silent", "--fail", "--max-time", "10"],
+        input=config, text=True, capture_output=True, timeout=12,
+    )
+    return result.returncode == 0 and json.loads(result.stdout).get("ok") is True
+
+
 def send(folder, message):
     try:
         credentials = local_credentials(folder)
@@ -35,9 +53,15 @@ def send(folder, message):
             return "미설정"
         data = urlencode({"chat_id": credentials["chat_id"], "text": message[:3500]}).encode("utf-8")
         request = Request(f"https://api.telegram.org/bot{credentials['token']}/sendMessage", data=data)
-        with urlopen(request, timeout=10) as response:
-            if json.load(response).get("ok"):
-                return "발송 성공"
+        try:
+            with urlopen(request, timeout=10) as response:
+                accepted = json.load(response).get("ok") is True
+        except URLError as exc:
+            if os.name != "nt" or not isinstance(exc.reason, ssl.SSLCertVerificationError):
+                raise
+            accepted = _send_with_windows_curl(request)
+        if accepted:
+            return "발송 성공"
     except HTTPError as exc:
         return f"발송 실패 (Telegram HTTP {exc.code})"
     except Exception:
