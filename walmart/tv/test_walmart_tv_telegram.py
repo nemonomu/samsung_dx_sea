@@ -5,6 +5,7 @@ import unittest
 from contextlib import nullcontext
 from pathlib import Path
 from unittest.mock import Mock, patch
+from urllib.error import HTTPError
 from urllib.parse import parse_qs
 
 from walmart.tv import walmart_tv_telegram as telegram
@@ -63,6 +64,18 @@ class TelegramTests(unittest.TestCase):
                 outcome = telegram.send({'state': 'failed'})
             self.assertIn('발송 실패', outcome)
             self.assertNotIn('sensitive', outcome)
+
+    def test_telegram_rejection_reports_status_without_token(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            settings = Path(tmp) / 'CarrefourTV' / 'telegram.xml'
+            settings.parent.mkdir()
+            settings.touch()
+            config = Mock(stdout=json.dumps({'token': 'secret-token', 'chat_id': '123'}))
+            error = HTTPError('https://example.invalid/botsecret-token', 403, 'forbidden', None, None)
+            with patch.dict('os.environ', {'LOCALAPPDATA': tmp}), \
+                 patch.object(telegram.subprocess, 'run', return_value=config), \
+                 patch.object(telegram, 'urlopen', side_effect=error):
+                self.assertEqual(telegram.send({}), '발송 실패 (Telegram HTTP 403)')
 
     def test_launcher_reports_startup_error_once(self):
         from walmart.tv import wmart_tv_launcher
