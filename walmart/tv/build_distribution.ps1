@@ -16,7 +16,7 @@ if (-not (Test-Path -LiteralPath $parent -PathType Container)) { throw "Destinat
 $files = @(
     '.gitignore',
     'common/__init__.py', 'common/setup.py', 'common/base_crawler.py', 'common/walmart_base.py',
-    'common/data_extractor.py', 'common/alert_hhp_monitor.py', 'walmart/__init__.py',
+    'common/data_extractor.py', 'common/alert_hhp_monitor.py', 'common/sea_telegram.py', 'walmart/__init__.py',
     'walmart/tv/__init__.py', 'walmart/tv/wmart_tv_launcher.py', 'walmart/tv/wmart_tv_crawl.py',
     'walmart/tv/wmart_tv_main.py', 'walmart/tv/wmart_tv_bsr.py', 'walmart/tv/wmart_tv_dt.py',
     'walmart/tv/wmart_tv_dt_update.py', 'walmart/tv/wmart_tv_next_data.py', 'walmart/tv/wmart_tv_render.py',

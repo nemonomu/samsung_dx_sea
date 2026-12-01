@@ -8,17 +8,34 @@ from unittest.mock import Mock, patch
 from urllib.error import HTTPError
 from urllib.parse import parse_qs
 
+from common import sea_telegram
 from walmart.tv import walmart_tv_telegram as telegram
 
 
 class TelegramTests(unittest.TestCase):
+    def setUp(self):
+        folder = self.enterContext(tempfile.TemporaryDirectory())
+        self.enterContext(patch.object(telegram, 'ROOT', Path(folder)))
+
+    def test_local_settings_take_priority_over_windows_settings(self):
+        config = telegram.ROOT / '.env.telegram'
+        config.write_text('TELEGRAM_BOT_TOKEN=123:fake-token\nTELEGRAM_CHAT_ID=-456\n', encoding='utf-8')
+        with patch.object(telegram.subprocess, 'run') as run, \
+             patch.object(sea_telegram, 'urlopen', return_value=io.BytesIO(b'{"ok": true}')) as send:
+            self.assertEqual(telegram.send({'state': 'complete', 'batch_id': 'w_1'}), '발송 성공')
+        run.assert_not_called()
+        send.assert_called_once()
+        payload = parse_qs(send.call_args.args[0].data.decode('utf-8'))
+        self.assertEqual(payload['chat_id'], ['-456'])
+        self.assertIn('w_1', payload['text'][0])
+
     def test_messages_distinguish_completion_partial_and_interruption(self):
         status = {'batch_id': 'w_1', 'state': 'partial',
                   'stages': {'main': {'saved': 3, 'target': 5, 'failed_pages': [2]}},
                   'pending_details': 2, 'pending_recovery_snapshots': 1,
                   'errors': [{'stage': 'bsr_primary', 'error': 'TimeoutError'}]}
         text = telegram.message(status, 'test.log')
-        self.assertIn('부분 수집', text)
+        self.assertTrue(text.startswith('🟠 [미국 Walmart TV] 부분 수집\n\n'))
         self.assertIn('MAIN: 3 / 5', text)
         self.assertIn('미확인 페이지: [2]', text)
         self.assertIn('TimeoutError', text)

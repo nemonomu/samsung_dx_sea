@@ -544,7 +544,22 @@ class WalmartTVIntegratedCrawler:
                 f"at={datetime.now(self.korea_tz).isoformat(timespec='seconds')}",
                 flush=True,
             )
-            self.base_crawler.stop_logging()
+            try:
+                from walmart.tv.walmart_tv_telegram import send
+                stages = {
+                    kind: {'saved': crawl_results[kind].get('records', 0)}
+                    for kind in ('main', 'bsr') if isinstance(crawl_results[kind], dict)
+                }
+                alert = {
+                    'state': 'complete' if batch_status == 'ok' else batch_status,
+                    'batch_id': self.batch_id, 'stages': stages,
+                    'pending_details': max(0, (detail.get('target_records') or 0) - (detail.get('saved_records') or 0)),
+                }
+                print(f'[TELEGRAM] {send(alert, log_file)}', flush=True)
+            except Exception as exc:
+                print(f'[TELEGRAM ERROR] error={type(exc).__name__}', flush=True)
+            finally:
+                self.base_crawler.stop_logging()
 
 
 @contextmanager
