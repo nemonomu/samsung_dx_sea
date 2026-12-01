@@ -20,6 +20,7 @@ $files = @(
     'walmart/tv/__init__.py', 'walmart/tv/wmart_tv_launcher.py', 'walmart/tv/wmart_tv_crawl.py',
     'walmart/tv/wmart_tv_main.py', 'walmart/tv/wmart_tv_bsr.py', 'walmart/tv/wmart_tv_dt.py',
     'walmart/tv/wmart_tv_dt_update.py', 'walmart/tv/wmart_tv_next_data.py', 'walmart/tv/wmart_tv_render.py',
+    'walmart/tv/btf_hash.py',
     'walmart/tv/wmart_tv_save_recovery.py', 'walmart/tv/wmart_tv_replay_saves.py',
     'walmart/tv/lab_batch.py', 'walmart/tv/lab_chain.py', 'walmart/tv/lab_full_miss.py',
     'walmart/tv/lab_listing.py', 'walmart/tv/lab_next_data.py', 'walmart/tv/lab_partial_recovery.py',

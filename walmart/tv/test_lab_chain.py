@@ -19,7 +19,7 @@ class FakeTransport:
         self.calls.append('zenrows')
         return {'data': {'valid': True}, 'attempts': [{'route': 'zenrows_static', 'valid': True}]}
     def _event(self, *args, **kwargs):
-        pass
+        return getattr(self, 'event_path', None)
     def close(self):
         pass
 
@@ -28,6 +28,15 @@ class ChainTests(unittest.TestCase):
     def setUp(self):
         FakeTransport.calls = []
         FakeTransport.outcome = {}
+
+    @patch('walmart.tv.lab_chain.LabTransport', FakeTransport)
+    def test_similar_backup_can_log_before_any_html_backup(self):
+        chain = ChainedTransport()
+        chain.event_path = 'transport_events.jsonl'
+        chain.evidence_dir = 'evidence'
+        self.assertEqual(chain._event('https://www.walmart.com/ip/1', 'request_started',
+                                      {'route': 'zenrows_json'}), chain.event_path)
+        self.assertEqual(chain.control.evidence_dir, chain.evidence_dir)
 
     @patch('walmart.tv.lab_chain.LabTransport', FakeTransport)
     def test_stops_after_first_success(self):

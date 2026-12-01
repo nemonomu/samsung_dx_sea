@@ -17,7 +17,7 @@ class ChainedTransport:
         self._request_lock = threading.RLock()
 
     def __getattr__(self, name):
-        return getattr(self.control, name)
+        return getattr(self._prepare(self.control), name)
 
     def _prepare(self, client):
         client.event_path = self.event_path
