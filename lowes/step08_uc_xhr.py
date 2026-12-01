@@ -394,6 +394,9 @@ def collect_fulfillment_display(driver, sku, response, store, flag_cache):
         'services_blocked': False,
     })
     flags = state['flags']
+    trace = ({'enableNetworkStock': flags.get('enableNetworkStock'),
+              'services_request': 'not_required'}
+             if ZIP == '10010' and lowes_product_type().upper() in ('REF', 'LDY') else None)
     try:
         payload = json.loads(response.get('body') or '{}')
         node = payload.get('productDetails', {}).get(str(sku)) or {}
@@ -406,22 +409,28 @@ def collect_fulfillment_display(driver, sku, response, store, flag_cache):
         services = {'rtf': False, 'eligible_methods': None}
     elif needs_service_selection(node) and state['services_blocked']:
         service_reason = 'services_blocked_in_this_context'
+        if trace is not None:
+            trace['services_request'] = 'skipped_blocked'
     elif needs_service_selection(node):
         # Match ServiceDiscovery's guest request; it uses the nearby delivery
         # store, not the pickup store. Project display inputs, never persist its
         # full context/user payload in raw artifacts or the CSV.
         try:
+            if trace is not None:
+                trace['services_request'] = 'attempted'
             service_response = run_xhr_get(driver,
                 f'/purchase/api/items/{sku}/additionalServices?storeNumber={int(NEARBY_STORE or store)}'
                 f'&quantity=1&zipCode={ZIP}&stateCode={STATE}&userType=REGULAR&isSDV2Enabled=true',
                 headers={'content-type': 'application/json', 'x-requested-with': 'XMLHttpRequest',
                          'x-include-context': 'true'})
-            services, service_reason = service_selection(service_response)
+            if trace is not None:
+                trace['services_http_status'] = (service_response or {}).get('status')
+            services, service_reason = service_selection(service_response, trace=trace)
             if service_response.get('status') in (401, 403, 429):
                 state['services_blocked'] = True
         except Exception as exc:
             service_reason = 'services_' + type(exc).__name__
-    values, reason = api_display(node, flags, services=services)
+    values, reason = api_display(node, flags, services=services, trace=trace)
     pickup, pickup_reason = pickup_display(node, payload.get('storeDetails'), flags)
     values.update(pickup)
     reasons = ';'.join(dict.fromkeys(x for x in (reason, pickup_reason, service_reason) if x))
@@ -432,7 +441,47 @@ def collect_fulfillment_display(driver, sku, response, store, flag_cache):
     if reasons:
         state['unresolved'] += 1
         print(f'[fulfillment] sku={sku} {status}: {reasons}')
-    return {'status': status, 'body': json.dumps(evidence, ensure_ascii=False)}
+    response = {'status': status, 'body': json.dumps(evidence, ensure_ascii=False)}
+    if trace is not None and (values['delivery_availability'] in (None, '')
+                              or values['available_quantity_for_purchase_delivery'] in (None, '')):
+        trace.update(parser_reason=reason, service_reason=service_reason)
+        response['delivery_gap'] = trace
+    return response
+
+
+def log_delivery_gap(row, responses):
+    product_type = lowes_product_type().upper()
+    if ZIP != '10010' or product_type not in ('REF', 'LDY'):
+        return
+    quantity = row.get('available_quantity_for_purchase_delivery')
+    label = row.get('delivery_availability')
+    missing_quantity = quantity in (None, '')
+    missing_label = label in (None, '')
+    if not missing_quantity and not missing_label:
+        return
+    detail = responses['productdetail']
+    trace = (responses.get('fulfillment_display') or {}).get('delivery_gap', {})
+    reason = detail.get('problem') or trace.get('parser_reason')
+    event = {
+        'case': 'both_missing' if missing_quantity and missing_label else
+                ('quantity_missing' if missing_quantity else 'label_missing'),
+        'product_type': product_type, 'sku': row['omni_item_id'], 'timestamp': row['detail_fetch_at'],
+        'zip': ZIP, 'store': row['serving_store'], 'nearby_store': NEARBY_STORE,
+        'available_quantity_for_purchase_delivery': quantity, 'delivery_availability': label,
+        'productdetail_status': detail.get('status'), 'productdetail_problem': detail.get('problem'),
+        **trace,
+    }
+    if detail.get('problem'):
+        event['services_request'] = 'skipped_productdetail_failed'
+    if missing_label:
+        label_reason = trace.get('delivery_reason') or reason or 'unknown'
+        if label_reason == 'unknown_service_selection' and trace.get('service_reason'):
+            label_reason = trace['service_reason']
+        event['delivery_reason'] = label_reason
+    if missing_quantity:
+        event['quantity_reason'] = (trace.get('quantity_reason') or trace.get('delivery_reason')
+                                    or reason or 'unknown')
+    print('[delivery_gap] ' + json.dumps(event, ensure_ascii=True))
 
 
 def fetch_sku(driver, sku, category_id, parent_category, store=None, flag_cache=None, previous=None):
@@ -981,6 +1030,7 @@ def main():
 
     def retain(rank, src, sku, responses, store):
         row = build_row(src, sku, responses, serving_store=store)
+        log_delivery_gap(row, responses)
         warnings = detail_warnings(rank, sku, responses, row)
         success_rows.append(row)
         warning_rows.extend(warnings)

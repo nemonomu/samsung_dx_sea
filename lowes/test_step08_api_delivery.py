@@ -382,7 +382,7 @@ class ServiceAndCollectorTests(unittest.TestCase):
                 with self.subTest(category=category, expected=expected):
                     namespace = parser_functions(category)
                     namespace['run_xhr_get'] = lambda *args, **kwargs: rdp_service_response()
-                    namespace['api_display'] = lambda node, flags, services=None: display.api_display(node, flags, NOW, services)
+                    namespace['api_display'] = lambda node, flags, **kwargs: display.api_display(node, flags, NOW, **kwargs)
                     namespace['pickup_display'] = lambda node, store, flags: display.pickup_display(node, store, flags, NOW)
                     namespace['print'] = lambda *args, **kwargs: None
                     response = {'status': 200, 'body': json.dumps({'productDetails': {'sample': node}, 'storeDetails': STORE})}
@@ -408,7 +408,7 @@ class ServiceAndCollectorTests(unittest.TestCase):
             calls.append((path, kwargs.get('headers')))
             return rdp_service_response()
         namespace['run_xhr_get'] = get
-        namespace['api_display'] = lambda node, flags, services=None: display.api_display(node, flags, NOW, services)
+        namespace['api_display'] = lambda node, flags, **kwargs: display.api_display(node, flags, NOW, **kwargs)
         namespace['pickup_display'] = lambda node, store, flags: display.pickup_display(node, store, flags, NOW)
         response = {'status': 200, 'body': json.dumps({'productDetails': {'sample': washer()}, 'storeDetails': STORE})}
         evidence = json.loads(namespace['collect_fulfillment_display'](None, 'sample', response, '0289', {})['body'])

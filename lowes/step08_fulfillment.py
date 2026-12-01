@@ -153,7 +153,7 @@ def is_major(product):
             or str((product.get('merchandisingHierarchy') or {}).get('productGroup')) in APPLIANCE_GROUPS)
 
 
-def service_selection(response):
+def service_selection(response, *, trace=None):
     """Project only display inputs from the read-only additionalServices API.
 
     ServiceDiscovery 0_124_0 defaults CUSTOM_RTF to its first service after
@@ -171,6 +171,13 @@ def service_selection(response):
         return None, 'missing_or_restricted_services'
     if any(not isinstance(services.get(key, []), list) for key in ('CUSTOM_RTF', 'ILB', 'LAB')):
         return None, 'invalid_services_shape'
+    if trace is not None:
+        keys = ('selected', 'isDefaultSelected', 'isPremiumInstallation', 'mandatory')
+        trace['installation_options'] = {
+            key: [{k: item[k] for k in keys if k in item} if isinstance(item, dict)
+                  else {'invalid_option': True} for item in services[key]]
+            for key in ('ILB', 'LAB') if key in services
+        }
     # Premium/default installation or assembly can change the selected method.
     for key in ('ILB', 'LAB'):
         for item in services.get(key) or []:
@@ -277,7 +284,7 @@ def pickup_display(node, store_details=None, flags=None, now=None):
     return result, quantity_reason
 
 
-def _candidate_display(node, flags=None, now=None, services=None):
+def _candidate_display(node, flags=None, now=None, services=None, trace=None):
     """Render verified guest cases from API data; return explicit partial reasons.
 
     No HTML request or browser navigation is a fallback. Inventory availability,
@@ -287,11 +294,17 @@ def _candidate_display(node, flags=None, now=None, services=None):
     items = inventory_items(node)
     if items is None:
         return result, 'missing_page_inventory'
+    if trace is not None:
+        keys = ('fulfillmentType', 'fullMtdMsg', 'priority', 'isAvlSts', 'orderItemMinQty',
+                'totalQty', 'itmConsolidationApptDate', 'itmConsolidationDate')
+        trace['options'] = [{k: slot[k] for k in keys if k in slot} for slot in items]
     kinds = [method(x) for x in items]
     if len(kinds) != len(set(kinds)):
         return result, 'duplicate_fulfillment_methods'
     active = [x for x in items if method(x) != 'pickup' and eligible(x)]
     if not active:
+        if trace is not None:
+            trace['delivery_reason'] = 'no_eligible_delivery_option'
         return result, ''
     flags = flags or {}
     if any(name not in flags for name in FLAG_NAMES):
@@ -319,21 +332,34 @@ def _candidate_display(node, flags=None, now=None, services=None):
                 and (allowed is None or method(x) in allowed)]
 
     def quantity(slots):
+        if trace is not None:
+            trace['quantity_methods'] = [method(slot) for slot in slots]
         if not flags['enableNetworkStock']:
+            if trace is not None:
+                trace['quantity_reason'] = 'network_stock_disabled'
             return ''
         values = [x.get('totalQty') for x in slots]
         if not values or any(display_quantity(x) == '' for x in values):
+            if trace is not None:
+                trace['quantity_reason'] = 'missing_or_invalid_totalQty'
             issues.append('missing_display_quantity')
             return ''
         return display_quantity(max(values))
 
-    def calendar(slot, kind, *, relative=True):
+    def calendar(slot, kind, *, relative=True, delivery_card=False):
         if kind == 'parcel':
             value = promise_date(slot, parcel=True)
         elif kind in ('delivery', 'fasttruck'):
             value = slot.get('itmConsolidationApptDate') or slot.get('itmConsolidationDate')
         else:
             value = promise_date(slot)
+        if delivery_card and trace is not None:
+            trace['delivery_date_value'] = value
+            if kind in ('delivery', 'fasttruck'):
+                trace['delivery_date_field'] = (
+                    'itmConsolidationApptDate' if slot.get('itmConsolidationApptDate')
+                    else 'itmConsolidationDate' if slot.get('itmConsolidationDate') else None
+                )
         label = date_label(value, now=now, relative=relative)
         if not label:
             issues.append('missing_' + kind + '_promise')
@@ -358,12 +384,21 @@ def _candidate_display(node, flags=None, now=None, services=None):
         return slots[priorities.index(first)]
 
     if three and parcel and services is not None and (allowed is None or 'parcel' in allowed):
-        label = calendar(parcel, 'parcel')
+        if trace is not None:
+            trace['delivery_method'] = 'parcel'
+        label = calendar(parcel, 'parcel', delivery_card=True)
         if label:
             result['delivery_availability'] = 'Shipping ' + label
+        elif trace is not None:
+            trace['delivery_reason'] = 'missing_or_invalid_parcel_promise'
         result['available_quantity_for_purchase_delivery'] = quantity([parcel])
     candidates = delivery if three else [x for x in active if allowed is None or method(x) in allowed]
+    if trace is not None and three and 'delivery_method' not in trace:
+        trace['delivery_reason'] = ('unknown_service_selection' if services is None else
+                                    'no_eligible_shipping_card')
     if not candidates:
+        if trace is not None and not three:
+            trace['delivery_reason'] = 'no_service_eligible_delivery_option'
         return result, ';'.join(dict.fromkeys(issues))
     chosen = selected(candidates)
     if chosen is None:
@@ -383,6 +418,8 @@ def _candidate_display(node, flags=None, now=None, services=None):
             else:
                 result['fastest_delivery'] = 'Get it ' + label
     else:
+        if trace is not None:
+            trace['delivery_method'] = kind
         grouped = [x for x in items if method(x) != 'pickup' and (x.get('isAvlSts') or x.get('totalQty'))]
         result['available_quantity_for_purchase_delivery'] = quantity(grouped)
         if services is not None and not services.get('rtf'):
@@ -393,14 +430,20 @@ def _candidate_display(node, flags=None, now=None, services=None):
                 # alternative instead of the first delivery option. Do not
                 # confuse that state with a selected delivery date.
                 issues.append('pickup_selected_delivery_message_not_verified')
+                if trace is not None:
+                    trace['delivery_reason'] = issues[-1]
                 return result, ';'.join(dict.fromkeys(issues))
         if services is not None:
             if services.get('rtf'):
                 result['delivery_availability'] = 'Delivery w/FREE Installation'
+                if trace is not None:
+                    trace['delivery_label_source'] = 'CUSTOM_RTF'
             else:
-                label = calendar(chosen, kind)
+                label = calendar(chosen, kind, delivery_card=True)
                 if label:
                     result['delivery_availability'] = 'Delivery ' + label
+                elif trace is not None:
+                    trace['delivery_reason'] = 'missing_or_invalid_' + kind + '_promise'
             if major and kind == 'fasttruck':
                 label = calendar(chosen, kind, relative=False)
                 if label:
@@ -438,12 +481,12 @@ def selected_delivery_text(options):
     return text.strip(), ''
 
 
-def api_display(node, flags=None, now=None, services=None, delivery_options=None):
+def api_display(node, flags=None, now=None, services=None, delivery_options=None, *, trace=None):
     """Use the selected FAST_TRUCK appointment or verified Fast Delivery card date.
 
     Keep delivery_options for call compatibility. Dates come from the API.
     """
-    return _candidate_display(node, flags, now, services)
+    return _candidate_display(node, flags, now, services, trace)
 
 
 def displayed_fields(cards, fast_message=''):
