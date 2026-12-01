@@ -662,6 +662,7 @@ const absolute = href => {
   catch (e) { return href || ''; }
 };
 const productLinkSelector = 'a[href*="/product/"][href*="/sku/"]';
+const productTitleLinkSelector = productLinkSelector + '[data-testid="product-card-title-link"]';
 const targetHeadline = norm('%PROMOTION_DOM_HEADLINE%');
 const targetSubheadline = norm('%PROMOTION_DOM_SUBHEADLINE%');
 const targetPlacement = clean('%PROMOTION_DOM_PLACEMENT%');
@@ -726,7 +727,8 @@ const productCards = Array.from(chosenCarousel.querySelectorAll(productCardSelec
 const cardRoots = Array.from(new Set(productCards.map(card => card.closest('li.c-carousel-item, li[data-order]') || card)));
 const items = [];
 for (const [index, card] of cardRoots.entries()) {
-  const link = card.querySelector(productLinkSelector);
+  const titleLink = card.querySelector(productTitleLinkSelector);
+  const link = titleLink || card.querySelector(productLinkSelector);
   if (!link) continue;
   const productCard = link.closest(productCardSelector) || card.querySelector(productCardSelector) || card;
   const img = productCard.querySelector('img[alt]');
@@ -734,7 +736,7 @@ for (const [index, card] of cardRoots.entries()) {
   const parsedOrder = rawOrder !== null && /^\d+$/.test(rawOrder) ? Number(rawOrder) + 1 : index + 1;
   items.push({
     href: absolute(link.getAttribute('href') || link.href),
-    linkText: clean(link.innerText),
+    linkText: clean(titleLink && titleLink.textContent) || clean(link.innerText),
     imageAlt: clean(img ? img.getAttribute('alt') : ''),
     cardText: clean(productCard.innerText || link.innerText),
     position: parsedOrder,
