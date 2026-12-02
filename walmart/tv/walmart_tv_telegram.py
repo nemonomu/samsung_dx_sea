@@ -57,9 +57,6 @@ def message(status, log_file=None):
 
 
 def send(status, log_file=None):
-    batch_id = status.get('batch_id')
-    if isinstance(batch_id, str) and (batch_id == 'w_test' or batch_id.startswith('t_w_')):
-        return '테스트 배치 발송 생략'
     result = send_local(ROOT, message(status, log_file))
     if result != '미설정':
         return result

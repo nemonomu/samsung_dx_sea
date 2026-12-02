@@ -17,17 +17,6 @@ class TelegramTests(unittest.TestCase):
         folder = self.enterContext(tempfile.TemporaryDirectory())
         self.enterContext(patch.object(telegram, 'ROOT', Path(folder)))
 
-    def test_test_batches_skip_both_telegram_transports(self):
-        with patch.object(telegram, 'send_local') as send_local, \
-             patch.object(telegram.subprocess, 'run') as load_windows_settings, \
-             patch.object(telegram, 'urlopen') as send_windows:
-            for batch_id in ('w_test', 't_w_20261202_173746'):
-                with self.subTest(batch_id=batch_id):
-                    telegram.send({'state': 'failed', 'batch_id': batch_id}, Mock())
-        send_local.assert_not_called()
-        load_windows_settings.assert_not_called()
-        send_windows.assert_not_called()
-
     def test_local_settings_take_priority_over_windows_settings(self):
         config = telegram.ROOT / '.env.telegram'
         config.write_text('TELEGRAM_BOT_TOKEN=123:fake-token\nTELEGRAM_CHAT_ID=-456\n', encoding='utf-8')

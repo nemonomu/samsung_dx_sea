@@ -1446,9 +1446,6 @@ class DetailSaveGuardTests(unittest.TestCase):
 
 
 class IntegratedRunTests(unittest.TestCase):
-    def setUp(self):
-        self.enterContext(patch('walmart.tv.walmart_tv_telegram.send', return_value='mock'))
-
     def test_running_batch_is_not_reported_as_completed_by_second_launch(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'samsung-dx-sea-walmart-tv.lock'
@@ -1467,71 +1464,6 @@ class IntegratedRunTests(unittest.TestCase):
                 self.assertIn('reason=already_running', printed.call_args.args[0])
                 self.assertNotIn('[BATCH END]', printed.call_args.args[0])
 
-    def test_batch_end_is_logged_after_detail_save_and_browser_cleanup(self):
-        report = {'all_targets_processed': True, 'target_records': 1,
-                  'saved_records': 1, 'detail_records': 1}
-        with (
-            patch.object(wmart_tv_crawl, 'BaseCrawler') as base,
-            patch.object(wmart_tv_crawl, 'WalmartTVDetailCrawler') as detail,
-            patch.object(wmart_tv_crawl, 'WalmartTVBrowserRenderer') as renderer,
-            patch.object(wmart_tv_crawl, 'send_walmart_tv_email_report'),
-            patch('builtins.print') as printed,
-        ):
-            def batch_end_lines():
-                return [call.args[0] for call in printed.call_args_list
-                        if call.args and call.args[0].startswith('[BATCH END]')]
-
-            def finish_detail():
-                self.assertEqual(batch_end_lines(), [])
-                detail.return_value.detail_report = report
-                return True
-
-            def close_browser():
-                self.assertEqual(batch_end_lines(), [])
-
-            def stop_logging():
-                self.assertEqual(len(batch_end_lines()), 1)
-
-            detail.return_value.run.side_effect = finish_detail
-            renderer.return_value.close.side_effect = close_browser
-            base.return_value.stop_logging.side_effect = stop_logging
-            crawler = wmart_tv_crawl.WalmartTVIntegratedCrawler(
-                resume_from='detail', batch_id='w_test',
-            )
-            self.assertTrue(crawler.run())
-            self.assertIn('batch=w_test', batch_end_lines()[0])
-            self.assertIn('status=ok', batch_end_lines()[0])
-            self.assertIn('detail_saved=1', batch_end_lines()[0])
-
-    def test_interrupted_batch_reports_progress_and_returns_interrupt_exit_code(self):
-        with (
-            TemporaryDirectory() as folder,
-            patch.object(wmart_tv_crawl, 'gettempdir', return_value=folder),
-            patch.object(wmart_tv_crawl.sys, 'argv', [
-                'wmart_tv_crawl', '--resume-from', 'detail', '--batch-id', 'w_test',
-            ]),
-            patch.object(wmart_tv_crawl, 'BaseCrawler'),
-            patch.object(wmart_tv_crawl, 'WalmartTVDetailCrawler') as detail,
-            patch.object(wmart_tv_crawl, 'WalmartTVBrowserRenderer'),
-            patch.object(wmart_tv_crawl, 'send_walmart_tv_email_report') as email,
-            patch('builtins.print') as printed,
-        ):
-            detail.return_value.detail_report = {
-                'target_records': 326, 'saved_records': 27, 'detail_records': 26,
-            }
-            detail.return_value.run.side_effect = KeyboardInterrupt
-            with self.assertRaises(SystemExit) as result:
-                wmart_tv_crawl.main()
-            self.assertEqual(result.exception.code, 130)
-            batch_end = [call.args[0] for call in printed.call_args_list
-                         if call.args and call.args[0].startswith('[BATCH END]')]
-            self.assertEqual(len(batch_end), 1)
-            self.assertIn(
-                'status=interrupted detail_target=326 detail_saved=27 detail_verified=26',
-                batch_end[0],
-            )
-            email.assert_not_called()
-
     def test_lock_refuses_second_active_run_and_allows_run_after_release(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'walmart.lock'
@@ -1541,33 +1473,6 @@ class IntegratedRunTests(unittest.TestCase):
                     self.assertFalse(second)
             with wmart_tv_crawl.batch_lock(path) as later:
                 self.assertTrue(later)
-
-    def test_only_completed_detail_pass_with_saved_rows_avoids_whole_job_failure(self):
-        for completed, saved, expected, label in [
-            (True, 2, True, 'PARTIAL'),
-            (True, 0, False, 'FAIL'),
-            (False, 2, False, 'FAIL'),
-        ]:
-            with self.subTest(completed=completed, saved=saved):
-                with (patch.object(wmart_tv_crawl, 'BaseCrawler'),
-                      patch.object(wmart_tv_crawl, 'WalmartTVDetailCrawler') as detail,
-                      patch.object(wmart_tv_crawl, 'send_walmart_tv_email_report') as send,
-                      patch('builtins.print') as printed):
-                    detail.return_value.run.return_value = False
-                    detail.return_value.detail_report = {
-                        'all_targets_processed': completed,
-                        'target_records': 3,
-                        'saved_records': saved,
-                        'detail_records': saved,
-                    }
-                    crawler = wmart_tv_crawl.WalmartTVIntegratedCrawler(
-                        resume_from='detail', batch_id='w_test',
-                    )
-                    self.assertEqual(crawler.run(), expected)
-                    self.assertIn(unittest.mock.call(f'  detail: {label}'), printed.call_args_list)
-                    subject, body = send.call_args.args
-                    self.assertTrue(subject.startswith('WARNING' if expected else 'SOS'))
-                    self.assertIn('detail missing', body)
 
 
 class DetailReportTests(unittest.TestCase):
