@@ -376,6 +376,37 @@ class SelectedOptionTests(unittest.TestCase):
 
 
 class ServiceAndCollectorTests(unittest.TestCase):
+    def test_optional_premium_offer_only_unlocks_ordinary_delivery(self):
+        premium = {'isPremiumInstallation': True}
+        for category, zipcode, flags, extra, kinds, expected in (
+            ('REF', '10010', {}, {}, ['Delivery'], 'Delivery Thu, Sep 24'),
+            ('LDY', '10010', {'selected': False}, {}, ['Delivery'], 'Delivery Thu, Sep 24'),
+            ('REF', '60622', {}, {}, ['Delivery'], ''),
+            ('TV', '10010', {}, {}, ['Delivery'], ''),
+            ('REF', '10010', {'selected': True}, {}, ['Delivery'], ''),
+            ('REF', '10010', {'mandatory': True}, {}, ['Delivery'], ''),
+            ('REF', '10010', {'isDefaultSelected': None}, {}, ['Delivery'], ''),
+            ('REF', '10010', {}, {'CUSTOM_RTF': [{}]}, ['Delivery'], ''),
+            ('REF', '10010', {}, {}, ['Pickup', 'Delivery'], ''),
+            ('REF', '10010', {}, {}, ['Delivery', 'FAST_TRUCK'], ''),
+        ):
+            with self.subTest(category=category, zipcode=zipcode, flags=flags, extra=extra, kinds=kinds):
+                node = washer()
+                items = node['location']['itemInventory']['itemAvailList']
+                items[:] = [item for item in items if item['fulfillmentType'] in kinds]
+                ns = parser_functions(category)
+                ns['ZIP'] = zipcode
+                ns['print'] = lambda *args: None
+                ns['api_display'] = lambda node, flags, **kw: display.api_display(node, flags, NOW, **kw)
+                ns['run_xhr_get'] = lambda *args, **kw: {'status': 200, 'body': json.dumps({
+                    'additionalServices': {'ILB': [premium | flags], **extra}})}
+                detail = {'body': json.dumps({'productDetails': {'sample': node}})}
+                evidence = ns['collect_fulfillment_display'](None, 'sample', detail, '0289', {})
+                values = json.loads(evidence['body'])['values']
+                self.assertEqual(values['delivery_availability'], expected)
+                self.assertEqual(values['available_quantity_for_purchase_delivery'], 14)
+                self.assertEqual(values['fastest_delivery'], '')
+
     def test_collector_and_row_preserve_fast_card_and_fast_truck_dates(self):
         for category in ('REF', 'LDY'):
             for node, expected in ((mini(), 'Get it Tomorrow'), (washer(), 'Get it by Wed, Sep 23')):

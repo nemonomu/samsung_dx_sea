@@ -178,6 +178,17 @@ def service_selection(response, *, trace=None):
                   else {'invalid_option': True} for item in services[key]]
             for key in ('ILB', 'LAB') if key in services
         }
+        options = [item for key in ('ILB', 'LAB') for item in services.get(key, [])]
+        # Only an optional premium offer may be disregarded for ordinary delivery.
+        # RTF has its own default-selection rules.
+        if (not services.get('CUSTOM_RTF') and options
+                and all(isinstance(item, dict)
+                        and isinstance(item.get('isPremiumInstallation', False), bool)
+                        and all(item.get(k, False) is False for k in
+                                ('selected', 'isDefaultSelected', 'mandatory'))
+                        for item in options)
+                and any(item.get('isPremiumInstallation') is True for item in options)):
+            trace['optional_premium_installation'] = True
     # Premium/default installation or assembly can change the selected method.
     for key in ('ILB', 'LAB'):
         for item in services.get(key) or []:
