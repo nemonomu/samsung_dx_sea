@@ -63,6 +63,7 @@ from walmart.tv.wmart_tv_next_data import (
     product_scope_query_params,
     repair_similar_text_encoding,
     review_response_scope_error,
+    review_page_summary,
 )
 
 _renderer_init_lock = threading.Lock()
@@ -890,11 +891,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
         formatted_star_rating = self._format_star_rating_value(product.get('star_rating'))
         if formatted_star_rating:
             product['star_rating'] = formatted_star_rating
-        elif normalize_int(product.get('count_of_reviews')) == 0:
+        elif normalize_int(product.get('count_of_star_ratings')) == 0:
             product['star_rating'] = 'No ratings yet'
-
-        if not product.get('count_of_star_ratings') and normalize_int(product.get('count_of_reviews')) == 0:
-            product['count_of_star_ratings'] = '0'
 
         if product.get('final_sku_price'):
             product['final_sku_price'] = self._money_value(product.get('final_sku_price'))
@@ -1037,7 +1035,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             if combined_data and lab_transport is not None:
                 failed_urls = sorted(client.failed_urls)
                 review_total = normalize_int(combined_data.get('count_of_reviews'))
-                if (review_total is not None and
+                if (combined_data.get('_review_pages_complete', True) and review_total is not None and
                         self._formatted_review_count(combined_data.get('detailed_review_content')) >= min(review_total, 20)):
                     recovered = [url for url in failed_urls if '/reviews/' in url]
                     failed_urls = [url for url in failed_urls if '/reviews/' not in url]
@@ -1576,16 +1574,9 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             'count_of_star_ratings': count_of_star_ratings,
         }
         review_total = normalize_int(count_of_reviews)
-        rating_total = normalize_int(count_of_star_ratings)
-        star_text = str(star_rating or '').strip().lower()
-        if review_total == 0 and rating_total in (None, 0) and star_text in ('', 'no ratings yet'):
-            return None, review_summary, True
-
-        inline_reviews = inline_reviews or []
         review_texts = []
+        seen_review_keys = set()
         product_url = product.get('product_url') if product else None
-        scope_params = product_scope_query_params(product_url)
-
         retry_total = self._env_int('WALMART_TV_REVIEW_NEXTDATA_RETRIES', 1)
         page2_retry_total = self._env_int('WALMART_TV_REVIEW_NEXTDATA_PAGE2_RETRIES', 2)
         extra_page_limit = self._env_int('WALMART_TV_REVIEW_NEXTDATA_EXTRA_PAGES', 2, minimum=0)
@@ -1600,49 +1591,18 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
         expected_review_count, page_limit, max_page = review_limits(review_total_hint)
 
         def accept_direct_review(data):
-            parsed = parse_review_page(data, limit=10)
-            seen = set(review_texts)
-            total = review_total
-            if total is None:
-                total = normalize_int(parsed.get('total_review_count'))
+            parsed = parse_review_page(data, limit=10, include_keys=True)
+            total = normalize_int(parsed.get('total_review_count')) if page_number == 1 else review_total
+            if total == 0:
+                return not parsed.get('reviews')
             expected = min(total, 20) if total is not None else expected_review_count
-            required = min(10, max(1, expected - len(seen)))
-            return len(set(parsed.get('reviews') or ()) - seen) >= required
+            required = min(10, max(1, expected - len(seen_review_keys)))
+            return len(set(parsed.get('review_keys') or ()) - seen_review_keys) >= required
 
         page_number = 1
-        # A single review has no ordering or pagination ambiguity.
-        if (
-            verified_inline
-            and review_total == 1
-            and rating_total is not None
-            and rating_total >= review_total
-            and re.fullmatch(r'[0-5](?:\.\d+)?', star_text)
-            and float(star_text) <= 5
-            and len(inline_reviews) == 1
-            and isinstance(inline_reviews[0], str)
-            and inline_reviews[0].strip()
-        ):
-            add_note('review_inline_reused', f'item={item} page=1 reviews=1')
-            return format_reviews(inline_reviews, limit=20), review_summary, True
-
-        # Page 1 of the review endpoint is the same ten reviews the detail page already carries when the
-        # detail review block is bound to this exact product/option (verified_inline checks lookupId and scope).
-        inline_page1 = [text for text in inline_reviews[:10] if isinstance(text, str) and text.strip()]
-        if (
-            verified_inline
-            and review_total is not None and review_total >= 2
-            and rating_total is not None and rating_total >= review_total
-            and re.fullmatch(r'[0-5](?:\.\d+)?', star_text)
-            and float(star_text) <= 5
-            and len(inline_page1) == len(inline_reviews[:10])
-            and len(inline_page1) >= min(review_total, 10)
-        ):
-            review_texts.extend(inline_page1)
-            page_number = 2
-            add_note('review_inline_page1_reused', f'item={item} page=1 reviews={len(inline_page1)}')
-
         while page_number <= max_page:
             page_added = False
+            count_before_page = len(review_texts)
             last_reason = 'no __NEXT_DATA__'
             fatal_scope_error = None
             page_retry_total = page2_retry_total if page_number >= 2 else retry_total
@@ -1677,125 +1637,68 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                     continue
 
                 fatal_scope_error = None
-                parsed = parse_review_page(next_data, limit=10)
+                parsed = parse_review_page(next_data, limit=10, include_keys=True)
                 page_reviews = parsed.get('reviews') or []
-                parsed_review_total = normalize_int(parsed.get('total_review_count'))
-                parsed_rating_total = normalize_int(parsed.get('count_of_star_ratings'))
-                parsed_star_rating = str(parsed.get('star_rating') or '').strip()
-                parsed_summary_complete = (
-                    parsed_review_total is not None
-                    and parsed_rating_total is not None
-                    and bool(parsed_star_rating)
-                )
-                if not parsed_summary_complete:
-                    summary_message = (
-                        "review response summary incomplete: "
-                        f"reviews={parsed.get('total_review_count')}, "
-                        f"rating={parsed.get('star_rating')}, "
-                        f"ratings={parsed.get('count_of_star_ratings')}"
-                    )
-                    if log:
-                        print(f"  [NEXT_DATA review INFO] {summary_message}; PDP summary preserved")
-
-                parsed_summary_key = (
-                    parsed_review_total,
-                    parsed_star_rating.lower(),
-                    parsed_rating_total,
-                )
+                endpoint_summary = review_page_summary(parsed)
+                if endpoint_summary is None:
+                    last_reason = 'review endpoint summary incomplete or inconsistent'
+                    continue
+                page_total = normalize_int(endpoint_summary['count_of_reviews'])
                 if page_number == 1:
-                    current_rating_total = normalize_int(review_summary.get('count_of_star_ratings'))
-                    current_star_rating = str(review_summary.get('star_rating') or '').strip()
-                    current_summary_complete = (
-                        normalize_int(review_summary.get('count_of_reviews')) is not None
-                        and current_rating_total is not None
-                        and bool(current_star_rating)
-                    )
-                    current_summary_key = (
-                        normalize_int(review_summary.get('count_of_reviews')),
-                        current_star_rating.lower(),
-                        current_rating_total,
-                    )
-                    if (
-                        current_summary_complete
-                        and parsed_summary_complete
-                        and current_summary_key != parsed_summary_key
-                    ):
-                        summary_message = (
-                            "PDP/review summary mismatch: "
-                            f"pdp={current_summary_key}, review={parsed_summary_key}, "
-                            f"scope={scope_params or '{}'}"
-                        )
-                        if log:
-                            print(f"  [NEXT_DATA review INFO] {summary_message}; PDP summary preserved")
-
-                    fallback_summary = {
-                        'count_of_reviews': parsed.get('total_review_count'),
-                        'star_rating': parsed.get('star_rating'),
-                        'count_of_star_ratings': parsed.get('count_of_star_ratings'),
-                    }
-                    for field_name, fallback_value in fallback_summary.items():
-                        if review_summary.get(field_name) in (None, '') and fallback_value not in (None, ''):
-                            review_summary[field_name] = fallback_value
-
-                    if review_total is None:
-                        review_total = normalize_int(review_summary.get('count_of_reviews'))
-                        if review_total is not None:
-                            expected_review_count, page_limit, max_page = review_limits(review_total)
-                else:
-                    accepted_summary_key = (
-                        normalize_int(review_summary.get('count_of_reviews')),
-                        str(review_summary.get('star_rating') or '').strip().lower(),
-                        normalize_int(review_summary.get('count_of_star_ratings')),
-                    )
-                    accepted_summary_complete = (
-                        accepted_summary_key[0] is not None
-                        and bool(accepted_summary_key[1])
-                        and accepted_summary_key[2] is not None
-                    )
-                    if (
-                        accepted_summary_complete
-                        and parsed_summary_complete
-                        and accepted_summary_key != parsed_summary_key
-                    ):
-                        summary_message = (
-                            "review page summary mismatch: "
-                            f"page1={accepted_summary_key}, page{page_number}={parsed_summary_key}, "
-                            f"scope={scope_params or '{}'}"
-                        )
-                        if log:
-                            print(f"  [NEXT_DATA review INFO] {summary_message}; PDP summary preserved")
+                    if bool(page_reviews) != bool(page_total) or len(set(parsed['review_keys'])) > page_total:
+                        last_reason = 'review bodies inconsistent with review count'
+                        continue
+                    # Keep the count, rating and bodies from the same scoped review population.
+                    conflicts = any(value is not None and review_summary[key] is not None
+                                    and value != review_summary[key] for key, value in endpoint_summary.items())
+                    if not conflicts:
+                        for key, value in review_summary.items():
+                            if endpoint_summary[key] is None:
+                                endpoint_summary[key] = value
+                    review_summary = endpoint_summary
+                    review_total = page_total
+                    expected_review_count, page_limit, max_page = review_limits(review_total)
+                    add_note('review_page1_verified', f'item={item} reviews={review_total}')
+                elif any(review_summary[key] is not None and value is not None and
+                         review_summary[key] != value for key, value in endpoint_summary.items()):
+                    last_reason = 'review page summary differs from page 1'
+                    continue
 
                 if review_total == 0:
                     page_added = True
                     break
 
                 if page_reviews:
-                    review_texts.extend(page_reviews)
-                    page_added = True
-                    break
+                    for key, text in zip(parsed['review_keys'], page_reviews):
+                        if key not in seen_review_keys:
+                            seen_review_keys.add(key)
+                            review_texts.append(text)
+                    if len(review_texts) > count_before_page:
+                        page_added = True
+                        break
+                    last_reason = 'review page repeated previously collected reviews'
+                    continue
 
                 last_reason = 'no parsed reviews'
                 if log and retry_index < page_retry_total:
                     print(f"  [NEXT_DATA review] page{page_number}: no parsed reviews, retrying ({retry_index + 1}/{page_retry_total})")
 
-            if fatal_scope_error and not page_added:
-                add_error('review_scope_mismatch', fatal_scope_error)
-                if log:
-                    print(f"  [NEXT_DATA review ERROR] {fatal_scope_error}")
-                return None, review_summary, False
-
-            if not page_added and page_number == 1 and inline_reviews:
-                review_texts.extend(inline_reviews)
-                page_added = True
-                if log:
-                    print(f"  [NEXT_DATA review] page1: fallback reused {len(inline_reviews)} inline reviews from detail payload")
-
             if not page_added:
-                stage = f'review_page{page_number}_next_data'
-                if page_number > page_limit:
-                    add_note(stage, last_reason)
+                if hasattr(client, 'failed_urls'):
+                    client.failed_urls.add(review_url)
+                if fatal_scope_error:
+                    add_error('review_scope_mismatch', fatal_scope_error)
                 else:
-                    add_error(stage, last_reason)
+                    stage = f'review_page{page_number}_next_data'
+                    if page_number > page_limit:
+                        add_note(stage, last_reason)
+                    else:
+                        add_error(stage, last_reason)
+                if page_number == 1:
+                    fallback = format_reviews(inline_reviews or [], limit=20) if verified_inline else None
+                    return fallback, review_summary, False
+                if fatal_scope_error:
+                    return format_reviews(review_texts, limit=20), review_summary, False
 
             detailed_review_content = format_reviews(review_texts, limit=20)
             collected_reviews = self._formatted_review_count(detailed_review_content)
@@ -1808,6 +1711,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
         complete = collected_reviews >= expected_review_count
 
         if not complete:
+            if hasattr(client, 'failed_urls') and not any('/reviews/' in url for url in client.failed_urls):
+                client.failed_urls.add(build_review_url(item, 1, product_url))
             message = f'expected {expected_review_count} reviews from {review_total}, collected {collected_reviews}'
             if log:
                 print(f"  [NEXT_DATA review PARTIAL] {message}; available reviews will be saved")
@@ -2007,7 +1912,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             combined_data.update({
                 'item': item,
                 'sku': sku,
-                'count_of_reviews': parsed.get('count_of_reviews') or '0',
+                'count_of_reviews': parsed.get('count_of_reviews'),
                 'star_rating': parsed.get('star_rating'),
                 'count_of_star_ratings': parsed.get('count_of_star_ratings'),
                 'offer': parsed.get('offer'),
@@ -2022,6 +1927,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                 'screen_size': screen_size,
                 'retailer_sku_name_similar': parsed.get('retailer_sku_name_similar'),
                 'detailed_review_content': detailed_review_content,
+                '_review_pages_complete': review_complete,
                 '_detail_source': source,
                 '_detail_location_zip': (result.get('meta') or {}).get('location_zip'),
                 '_detail_location_verified': (result.get('meta') or {}).get('location_verified'),

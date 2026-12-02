@@ -12,6 +12,7 @@ from walmart.tv.wmart_tv_next_data import (
     WalmartNextDataClient,
     build_item_url,
     build_review_url,
+    parse_detail_product,
     parse_review_page,
     product_scope_query_params,
     review_response_scope_error,
@@ -37,8 +38,8 @@ def review_next_data(
         'query': {'id': item, **query_scope},
         'payload': {
             'customerReviews': [
-                {'reviewId': str(index), 'reviewText': text}
-                for index, text in enumerate(reviews, 1)
+                {'reviewId': text, 'reviewText': text}
+                for text in reviews
             ],
             'reviewsWithTextCount': text_count,
             'totalReviewCount': rating_count,
@@ -705,6 +706,67 @@ class DetailRunFlowTests(unittest.TestCase):
 
 
 class ReviewCollectionTests(unittest.TestCase):
+    def test_review_endpoint_uses_owned_block_and_rejects_ambiguous_fallback(self):
+        selected = review_next_data(ITEM, ['selected'], 1, 3, 4.0)['payload']
+        other = review_next_data('another', ['other 1', 'other 2'], 2, 9, 3.0)['payload']
+        data = {'query': {'id': ITEM}, 'props': {'pageProps': {'initialData': {
+            'reviews': selected, 'suggestedProduct': {'reviews': other}}}}}
+        self.assertEqual(parse_review_page(data)['reviews'], ['selected'])
+        ambiguous = {'query': {'id': ITEM}, 'blocks': [selected, other]}
+        self.assertEqual(parse_review_page(ambiguous)['reviews'], [])
+        self.assertFalse(WalmartNextDataClient._usable_detail_or_review(build_review_url(ITEM), ambiguous))
+
+    def test_unobserved_counts_stay_unknown_when_review_page_fails(self):
+        parsed = parse_detail_product({'props': {'pageProps': {'initialData': {'product': {'usItemId': ITEM}}}}})
+        client = FakeNextDataClient({})
+        client.failed_urls = set()
+        content, summary, complete = bare_crawler().collect_reviews_next_data(
+            ITEM, parsed['count_of_reviews'], [], {'product_url': SCOPED_PRODUCT_URL},
+            star_rating=parsed['star_rating'], count_of_star_ratings=parsed['count_of_star_ratings'],
+            next_data_client=client, record_errors=False, log=False)
+        self.assertFalse(complete)
+        self.assertIsNone(content)
+        self.assertTrue(all(value is None for value in summary.values()))
+        self.assertEqual(client.failed_urls, {build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)})
+
+    def test_conflicting_lookup_does_not_replace_product_rating_count(self):
+        product = dict(usItemId=ITEM, id='selected', numberOfReviews=8148, averageRating=4.4)
+        reviews = dict(lookupId='group', reviewsWithTextCount=23, totalReviewCount=26,
+                       averageOverallRating=2.2, customerReviews=[{'reviewText': 'other item'}])
+        data = {'props': {'pageProps': {'initialData': {'product': product, 'reviews': reviews}}}}
+        parsed = parse_detail_product(data)
+        self.assertEqual((parsed['count_of_reviews'], parsed['count_of_star_ratings'], parsed['star_rating']),
+                         (None, '8,148', '4.4'))
+        self.assertEqual(parsed['inline_reviews'], [])
+        reviews.update(totalReviewCount=8148, averageOverallRating=4.4, reviewsWithTextCount=3496)
+        self.assertEqual(parse_detail_product(data)['count_of_reviews'], '3,496')
+
+    def test_repeated_review_ids_cannot_complete_a_second_page(self):
+        urls = [build_review_url(ITEM, page, SCOPED_PRODUCT_URL) for page in range(1, 5)]
+        reviews = [f'customer review {i}' for i in range(10)]
+        responses = {url: review_next_data(ITEM, reviews, 20, 88, 4.4, classType='REGULAR',
+                                         conditionGroupCode='2') for url in urls}
+        client = FakeNextDataClient(responses)
+        client.failed_urls = set()
+        content, summary, complete = bare_crawler().collect_reviews_next_data(
+            ITEM, '73', [], {'product_url': SCOPED_PRODUCT_URL}, star_rating='4.4', count_of_star_ratings='88',
+            next_data_client=client, record_errors=False, log=False)
+        self.assertFalse(complete)
+        self.assertEqual(summary['count_of_reviews'], '20')
+        self.assertEqual(content.count(' ||| ') + 1, 10)
+        self.assertIn(urls[1], client.failed_urls)
+
+    def test_page_one_keeps_compatible_rating_when_endpoint_only_supplies_text_count(self):
+        url = build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)
+        client = FakeNextDataClient({url: review_next_data(ITEM, ['one'], 1, None, None,
+                                                          classType='REGULAR', conditionGroupCode='2')})
+        content, summary, complete = bare_crawler().collect_reviews_next_data(
+            ITEM, '1', [], {'product_url': SCOPED_PRODUCT_URL}, star_rating='4.5', count_of_star_ratings='12',
+            next_data_client=client, record_errors=False, log=False)
+        self.assertTrue(complete)
+        self.assertEqual(summary, {'count_of_reviews': '1', 'star_rating': '4.5', 'count_of_star_ratings': '12'})
+        self.assertEqual(content, 'review1 - one')
+
     def test_first_direct_review_page_skips_browser_and_duplicate_page_uses_backups(self):
         first_page = [f'first review {index}' for index in range(10)]
         second_page = [f'second review {index}' for index in range(10)]
@@ -751,8 +813,10 @@ class ReviewCollectionTests(unittest.TestCase):
             ('zenrows', page2_url),
         ])
 
-    def test_no_ratings_skips_review_request(self):
-        client = FakeNextDataClient({})
+    def test_no_ratings_is_confirmed_on_first_review_page(self):
+        url = build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)
+        client = FakeNextDataClient({url: review_next_data(ITEM, [], 0, 0, None,
+                                                          conditionGroupCode='2', classType='REGULAR')})
         detailed, summary, complete = bare_crawler().collect_reviews_next_data(
             ITEM,
             '0',
@@ -767,7 +831,7 @@ class ReviewCollectionTests(unittest.TestCase):
         )
         self.assertTrue(complete)
         self.assertIsNone(detailed)
-        self.assertEqual(client.urls, [])
+        self.assertEqual(client.urls, [url])
         self.assertEqual(summary, {
             'count_of_reviews': '0',
             'star_rating': 'No ratings yet',
@@ -804,7 +868,7 @@ class ReviewCollectionTests(unittest.TestCase):
         self.assertEqual(detailed.count(' ||| ') + 1, 3)
         self.assertEqual(summary['count_of_reviews'], '3')
 
-    def test_photo_only_review_gap_preserves_pdp_count(self):
+    def test_review_page_text_count_controls_expected_number_of_bodies(self):
         url = build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)
         client = FakeNextDataClient({
             url: review_next_data(
@@ -831,9 +895,9 @@ class ReviewCollectionTests(unittest.TestCase):
             log=False,
         )
 
-        self.assertFalse(complete)
+        self.assertTrue(complete)
         self.assertEqual(summary, {
-            'count_of_reviews': '10',
+            'count_of_reviews': '9',
             'star_rating': '4.5',
             'count_of_star_ratings': '10',
         })
@@ -848,7 +912,7 @@ class ReviewCollectionTests(unittest.TestCase):
             review_url: review_next_data(
                 ITEM,
                 [f'text review {index}' for index in range(1, 10)],
-                9,
+                10,
                 10,
                 4.5,
                 conditionGroupCode='2',
@@ -973,13 +1037,13 @@ class ReviewCollectionTests(unittest.TestCase):
         self.assertEqual(detailed, 'review1 - scoped review')
         self.assertEqual(errors, [])
 
-    def test_only_verified_single_review_skips_a_request(self):
+    def test_single_review_is_checked_even_with_verified_inline(self):
         first_url = build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)
         responses = {first_url: review_next_data(
             ITEM, ['Same review'], 1, 1, 4.5, conditionGroupCode='2', classType='REGULAR',
         )}
         outputs = []
-        for verified, expected_urls in [(True, []), (False, [first_url])]:
+        for verified, expected_urls in [(True, [first_url]), (False, [first_url])]:
             client = FakeNextDataClient(responses)
             outputs.append(bare_crawler().collect_reviews_next_data(
                 ITEM, '1', ['Same review'], {'product_url': SCOPED_PRODUCT_URL},
@@ -1085,9 +1149,9 @@ class ReviewCollectionTests(unittest.TestCase):
         self.assertEqual(errors, [])
         self.assertEqual(
             [note['stage'] for note in notes],
-            ['review_page3_next_data', 'review_page4_next_data'],
+            ['review_page1_verified', 'review_page3_next_data', 'review_page4_next_data'],
         )
-        self.assertTrue(all(note['message'] == 'no parsed reviews' for note in notes))
+        self.assertTrue(all(note['message'] == 'no parsed reviews' for note in notes[1:]))
         self.assertEqual(
             client.urls,
             [page1, page2, page3, page3, page4, page4],
@@ -1142,7 +1206,7 @@ class ReviewCollectionTests(unittest.TestCase):
         )
         self.assertEqual(
             [note['stage'] for note in notes],
-            ['review_page3_next_data', 'review_page4_next_data'],
+            ['review_page1_verified', 'review_page3_next_data', 'review_page4_next_data'],
         )
 
     def test_optional_page_scope_mismatch_remains_an_error(self):
@@ -1191,10 +1255,10 @@ class ReviewCollectionTests(unittest.TestCase):
         )
 
         self.assertFalse(complete)
-        self.assertIsNone(detailed)
+        self.assertEqual(detailed.count(' ||| ') + 1, 19)
         self.assertEqual(errors[0]['stage'], 'review_scope_mismatch')
         self.assertIn('expected=100, actual=999', errors[0]['message'])
-        self.assertEqual(notes, [])
+        self.assertEqual([n['stage'] for n in notes], ['review_page1_verified'])
 
     def test_missing_scope_is_rejected_without_partial_merge(self):
         url = build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)
@@ -1219,12 +1283,12 @@ class ReviewCollectionTests(unittest.TestCase):
         self.assertEqual(summary['count_of_reviews'], '1')
         self.assertEqual(errors[0]['stage'], 'review_scope_mismatch')
 
-    def test_summary_mismatch_keeps_pdp_summary_and_accepts_reviews(self):
+    def test_review_page_summary_and_bodies_replace_conflicting_pdp(self):
         url = build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)
         client = FakeNextDataClient({
             url: review_next_data(
                 ITEM,
-                ['wrong summary'],
+                ['endpoint review'],
                 734,
                 8560,
                 4.4,
@@ -1245,16 +1309,16 @@ class ReviewCollectionTests(unittest.TestCase):
             error_collector=errors,
             log=False,
         )
-        self.assertTrue(complete)
-        self.assertEqual(detailed, 'review1 - wrong summary')
+        self.assertFalse(complete)
+        self.assertEqual(detailed, 'review1 - endpoint review')
         self.assertEqual(summary, {
-            'count_of_reviews': '1',
-            'star_rating': '1.0',
-            'count_of_star_ratings': '1',
+            'count_of_reviews': '734',
+            'star_rating': '4.4',
+            'count_of_star_ratings': '8,560',
         })
-        self.assertEqual(errors, [])
+        self.assertEqual([e['stage'] for e in errors], ['review_page2_next_data'])
 
-    def test_page_two_summary_mismatch_keeps_pdp_summary(self):
+    def test_second_page_conflict_only_preserves_first_page(self):
         source_url = 'https://www.walmart.com/ip/example/100?classType=REGULAR'
         page1 = build_review_url('100', 1, source_url)
         page2 = build_review_url('100', 2, source_url)
@@ -1289,14 +1353,14 @@ class ReviewCollectionTests(unittest.TestCase):
             error_collector=errors,
             log=False,
         )
-        self.assertTrue(complete)
-        self.assertEqual(detailed.count(' ||| ') + 1, 20)
+        self.assertFalse(complete)
+        self.assertEqual(detailed.count(' ||| ') + 1, 10)
         self.assertEqual(summary, {
             'count_of_reviews': '20',
             'star_rating': '4.5',
             'count_of_star_ratings': '25',
         })
-        self.assertEqual(errors, [])
+        self.assertEqual([e['stage'] for e in errors], ['review_page2_next_data'])
 
     def test_scope_mismatch_has_priority_in_parallel_reason(self):
         diagnostics = [

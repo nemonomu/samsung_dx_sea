@@ -48,26 +48,26 @@ def recover_saved_partials(integrated, connection, output, *, only_urls=None):
         try:
             candidate = latest
             events = []
-            if latest.get('_lab_failed_urls') or latest.get('_lab_similar_deferred'):
+            if latest.get('_lab_failed_urls') or latest.get('_lab_similar_deferred') or latest.get('_review_mismatch'):
                 candidate, events = recover_partial(crawler, product, latest, integrated._lab_transport)
                 queue.progress(product, candidate, events)
             desired = _normalized(crawler, candidate)
             if desired != current:
-                if desired[:5] != current[:5]:
+                if desired[:2] != current[:2]:
                     raise ValueError('confirmed core fields differ')
                 cursor = connection.cursor()
                 try:
                     cursor.execute('''UPDATE tv_retail_com
-                        SET detailed_review_content = %s, retailer_sku_name_similar = %s
+                        SET count_of_reviews = %s, star_rating = %s, count_of_star_ratings = %s,
+                            detailed_review_content = %s, retailer_sku_name_similar = %s
                         WHERE account_name = %s AND batch_id = %s AND product_url = %s
                           AND item IS NOT DISTINCT FROM %s AND final_sku_price IS NOT DISTINCT FROM %s
                           AND count_of_reviews IS NOT DISTINCT FROM %s AND star_rating IS NOT DISTINCT FROM %s
                           AND count_of_star_ratings IS NOT DISTINCT FROM %s
                           AND detailed_review_content IS NOT DISTINCT FROM %s
                           AND retailer_sku_name_similar IS NOT DISTINCT FROM %s''',
-                        (desired[5], desired[6], 'Walmart', integrated.batch_id, url, *current))
+                        (*desired[2:], 'Walmart', integrated.batch_id, url, *current))
                     if cursor.rowcount != 1:
-                        connection.rollback()
                         raise ValueError('saved row changed during recovery')
                     connection.commit()
                 finally:
@@ -77,5 +77,6 @@ def recover_saved_partials(integrated, connection, output, *, only_urls=None):
                 queue.complete(product)
             results.append({'url': url, 'status': 'unresolved' if unresolved else 'recovered', 'events': events})
         except Exception as exc:
+            connection.rollback()
             results.append({'url': url, 'status': 'failed', 'error': type(exc).__name__})
     return results

@@ -5,16 +5,22 @@ from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 from walmart.tv import lab_saved_full
+from walmart.tv.wmart_tv_dt import WalmartTVDetailCrawler
 
 
 class RecoveryTransactionTest(unittest.TestCase):
-    def run_case(self, rowcount=1, master=True):
+    def run_case(self, rowcount=1, master=True, saved_prices=None, backup_prices=None):
         url = 'https://www.walmart.com/ip/tv/123'
         product = {'product_url': url}
         candidate = {'item': '123', 'product_url': url, 'final_sku_price': '$10',
                      '_detail_location_zip': '11581', '_detail_source': 'zenrows_static'}
         old = {'item': '123', 'product_url': url, 'final_sku_price': None}
+        if saved_prices:
+            old.update(saved_prices)
+        if backup_prices:
+            candidate.update(backup_prices)
         crawler = MagicMock()
+        crawler._money_amount.side_effect = WalmartTVDetailCrawler._money_amount
         crawler.EXTRACTED_FIELDS = list(old)
         crawler._upsert_item_mst_once.return_value = master
         crawler._has_required_price.return_value = True
@@ -57,6 +63,18 @@ class RecoveryTransactionTest(unittest.TestCase):
         self.assertEqual(result[0]['status'], 'recovered')
         connection.commit.assert_called_once()
         self.assertFalse(crawler._upsert_item_mst_once.call_args.kwargs['commit'])
+
+    def test_saved_discount_recovered_only_with_matching_offer_price(self):
+        saved = dict(final_sku_price='$798', original_sku_price=None, savings=None)
+        backup = dict(final_sku_price='$798.00', original_sku_price='$999.99', savings='$201.99')
+        _, connection, _ = self.run_case(saved_prices=saved, backup_prices=backup)
+        args = connection.cursor.return_value.execute.call_args.args[1]
+        self.assertEqual(args[2:5], ['$798', '$999.99', '$201.99'])
+        for other_price in ('$848', None):
+            with self.subTest(price=other_price):
+                _, connection, _ = self.run_case(saved_prices=saved,
+                                                 backup_prices=dict(backup, final_sku_price=other_price))
+                connection.cursor.return_value.execute.assert_not_called()
 
 
 if __name__ == '__main__':

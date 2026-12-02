@@ -9,8 +9,19 @@ from pathlib import Path
 from urllib.parse import parse_qs, urlparse
 
 from walmart.tv.lab_next_data import WalmartLabClient
-from walmart.tv.wmart_tv_next_data import item_id_from_url, normalize_int, parse_review_page
+from walmart.tv.wmart_tv_next_data import (
+    build_review_url, item_id_from_url, normalize_int, parse_review_page,
+    product_scope_query_params, review_page_summary,
+)
 from walmart.tv.wmart_tv_save_recovery import atomic_json, json_value
+
+
+REVIEW_FIELDS = ('count_of_reviews', 'count_of_star_ratings', 'star_rating', 'detailed_review_content')
+
+
+def _needs_first_page(row, page_one):
+    pending = row.get('_lab_failed_urls') or []
+    return page_one in pending or (not pending and bool(row.get('_review_mismatch')))
 
 
 class PartialQueue:
@@ -80,7 +91,13 @@ class PartialQueue:
         previous = self.read(product)
         if previous is None:
             raise ValueError('missing primary snapshot')
+        page_one = build_review_url(previous.get('item'), 1, product.get('product_url'))
+        replaced_group = _needs_first_page(previous, page_one) and any(
+            event.get('stage') == 'review' and event.get('status') == 'group_recovered'
+            and event.get('url') == page_one for event in events)
         for key, value in previous.items():
+            if replaced_group and key in REVIEW_FIELDS:
+                continue
             if key.startswith('_') or value in (None, ''):
                 continue
             current = row.get(key)
@@ -127,10 +144,34 @@ def recover_partial(crawler, product, initial, transport, *, client=None):
     remaining = []
     events = []
     recovered_pages = set()
+    product_url = product.get('product_url')
+    page_one = build_review_url(item, 1, product_url)
+    if _needs_first_page(initial, page_one):
+        # A failed first page leaves the source of the whole group unverified. Rebuild
+        # from the same scoped first page before replacing any previously saved values.
+        notes = []
+        content, summary, complete = crawler.collect_reviews_next_data(
+            item, None, [], product, next_data_client=client, record_errors=False,
+            note_collector=notes, log=False)
+        verified = any(note.get('stage') == 'review_page1_verified' for note in notes)
+        lost_summary = any(initial.get(field) not in (None, '') and summary.get(field) in (None, '')
+                           for field in ('count_of_reviews', 'star_rating', 'count_of_star_ratings'))
+        if verified and complete and not lost_summary:
+            row.update(summary)
+            row['detailed_review_content'] = content
+            row.pop('_review_mismatch', None)
+            row['_fast_errors'] = [error for error in row.get('_fast_errors') or []
+                                   if not str(error.get('stage', '')).startswith('review_')]
+            events.append({'stage': 'review', 'status': 'group_recovered', 'url': page_one})
+        else:
+            remaining.extend(pending or [page_one])
+            events.append({'stage': 'review', 'status': 'unresolved', 'url': page_one})
+        pending = []
     for url in pending:
         if not urlparse(url).path.startswith('/reviews/'):
             continue
-        if str(item_id_from_url(url)) != item:
+        if (str(item_id_from_url(url)) != item
+                or product_scope_query_params(url) != product_scope_query_params(product_url)):
             remaining.append(url)
             events.append({'stage': 'review', 'status': 'identity_mismatch'})
             continue
@@ -141,7 +182,7 @@ def recover_partial(crawler, product, initial, transport, *, client=None):
             events.append({'stage': 'review', 'status': 'failed', 'attempts': result.get('attempts') or []})
             continue
         parsed = parse_review_page(data, limit=10)
-        if not _summary_matches(row, parsed):
+        if review_page_summary(parsed) is None or not _summary_matches(row, parsed):
             remaining.append(url)
             events.append({'stage': 'review', 'status': 'summary_mismatch'})
             continue

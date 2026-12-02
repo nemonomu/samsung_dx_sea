@@ -7,6 +7,7 @@ import sys
 import threading
 import time
 from datetime import datetime, timezone
+from decimal import Decimal
 from email.utils import parsedate_to_datetime
 from html import unescape as html_unescape
 from pathlib import Path
@@ -859,7 +860,7 @@ class WalmartNextDataClient:
             actual_page = (next_data.get("query") or {}).get("page") or "1"
             return (review_response_scope_error(next_data, item_id_from_url(url), url) is None
                     and str(actual_page) == str(expected_page)
-                    and find_reviews_node(next_data) is not None)
+                    and _review_page_node(next_data) is not None)
         return True
 
     @staticmethod
@@ -1703,7 +1704,55 @@ def _savings_string(price_info):
     return None
 
 
-def _review_texts_from_reviews_node(reviews_node, limit=10):
+def _detail_prices(price_info, html_text):
+    current = _price_string(price_info)
+    original = _was_price_string(price_info)
+    savings = _savings_string(price_info)
+    result = (current, original, savings)
+    if (not current or not html_text or (original and savings) or "hero-price" not in html_text
+            or ("strike-through-price" not in html_text and "dollar-saving" not in html_text)):
+        return result
+    try:
+        tree = lxml_html.fromstring(html_text)
+    except (ValueError, lxml_html.etree.ParserError):
+        return result
+    # Use the selected offer's price section, excluding sticky clones and option/recommendation cards.
+    sections = tree.xpath(
+        "//*[contains(concat(' ', normalize-space(@class), ' '), ' buy-box-column ')]"
+        "//*[@data-seo-id='hero-price']/ancestor::section[1]"
+    )
+    if len(sections) != 1:
+        return result
+
+    def amount(xpath):
+        nodes = sections[0].xpath(xpath)
+        if len(nodes) == 1:
+            amounts = re.findall(r"\$\s*\d[\d,]*(?:\.\d{1,2})?", nodes[0].text_content())
+            if len(amounts) == 1:
+                return amounts[0].replace(" ", "")
+        return None
+
+    def dollars(value):
+        if value and re.fullmatch(r"\$\d[\d,]*(?:\.\d{1,2})?", value):
+            return Decimal(value[1:].replace(",", ""))
+        return None
+
+    shown_price = dollars(amount(".//*[@data-seo-id='hero-price']"))
+    if shown_price is None or shown_price != dollars(current):
+        return result
+    shown_original = amount(".//*[@data-seo-id='strike-through-price']")
+    shown_savings = amount(".//*[@data-testid='dollar-saving']")
+    if ((original and shown_original and dollars(original) != dollars(shown_original))
+            or (savings and shown_savings and dollars(savings) != dollars(shown_savings))):
+        return result
+    was, saved = dollars(original or shown_original), dollars(savings or shown_savings)
+    if ((was is not None and was <= shown_price) or (saved is not None and saved <= 0)
+            or (was is not None and saved is not None and was - shown_price != saved)):
+        return result
+    return current, original or shown_original, savings or shown_savings
+
+
+def _review_entries(reviews_node, limit):
     rows = []
     if not isinstance(reviews_node, dict):
         return rows
@@ -1712,23 +1761,36 @@ def _review_texts_from_reviews_node(reviews_node, limit=10):
             continue
         text = collapse_ws(review.get("reviewText") or review.get("text") or review.get("reviewBody"))
         if text:
-            rows.append(text)
+            review_id = review.get("reviewId") or review.get("id")
+            rows.append((("id", str(review_id)) if review_id else ("text", text), text))
         if len(rows) >= limit:
             break
     return rows
 
+
+def _review_texts_from_reviews_node(reviews_node, limit=10):
+    return [text for _, text in _review_entries(reviews_node, limit)]
+
 def find_reviews_node(value):
-    best = None
+    found = None
     for node in _walk(value):
         reviews = node.get("customerReviews") if isinstance(node, dict) else None
         if isinstance(reviews, list):
-            if best is None or len(reviews) > len(best.get("customerReviews") or []):
-                best = node
-    return best
+            if found is not None and node != found:
+                return None
+            found = node
+    return found
 
 
-def parse_review_page(next_data, limit=10):
-    reviews_node = find_reviews_node(next_data)
+def _review_page_node(next_data):
+    reviews = get_initial_data(next_data).get("reviews")
+    if isinstance(reviews, dict) and isinstance(reviews.get("customerReviews"), list):
+        return reviews
+    return find_reviews_node(next_data)
+
+
+def parse_review_page(next_data, limit=10, *, include_keys=False):
+    reviews_node = _review_page_node(next_data)
     if not reviews_node:
         return {
             "reviews": [],
@@ -1736,8 +1798,9 @@ def parse_review_page(next_data, limit=10):
             "star_rating": None,
             "count_of_star_ratings": None,
         }
-    return {
-        "reviews": _review_texts_from_reviews_node(reviews_node, limit=limit),
+    entries = _review_entries(reviews_node, limit)
+    parsed = {
+        "reviews": [text for _, text in entries],
         "total_review_count": parse_text_review_count(reviews_node),
         "star_rating": format_star_rating(
             reviews_node.get("roundedAverageOverallRating")
@@ -1745,6 +1808,28 @@ def parse_review_page(next_data, limit=10):
         ),
         "count_of_star_ratings": parse_star_rating_count(reviews_node),
     }
+    if include_keys:
+        parsed["review_keys"] = [key for key, _ in entries]
+    return parsed
+
+
+def review_page_summary(parsed):
+    """Return the endpoint's own summary only when its counts and rating agree."""
+    reviews = normalize_int(parsed.get("total_review_count"))
+    ratings = normalize_int(parsed.get("count_of_star_ratings"))
+    stars = parsed.get("star_rating")
+    if reviews is None or reviews < 0 or (ratings is not None and ratings < reviews):
+        return None
+    if stars == "No ratings yet" and (ratings or reviews):
+        return None
+    if stars and stars != "No ratings yet" and (not re.fullmatch(r"[0-5](?:\.\d+)?", stars) or float(stars) > 5):
+        return None
+    if ratings == 0:
+        if stars not in (None, "No ratings yet", "0.0"):
+            return None
+        stars = "No ratings yet"
+    return {"count_of_reviews": parsed["total_review_count"], "star_rating": stars,
+            "count_of_star_ratings": parsed.get("count_of_star_ratings")}
 
 
 def format_reviews(review_texts, limit=20):
@@ -2154,8 +2239,11 @@ def _idml_spec_value(initial_data, display_name):
 def parse_detail_product(next_data, html_text=None):
     initial_data = get_initial_data(next_data)
     product = initial_data.get("product") or {}
-    reviews_node = initial_data.get("reviews") or find_reviews_node(initial_data) or {}
+    reviews_node = initial_data.get("reviews")
+    if not isinstance(reviews_node, dict) or not reviews_node:
+        reviews_node = find_reviews_node(initial_data) or {}
     price_info = product.get("priceInfo") or {}
+    final_price, original_price, savings = _detail_prices(price_info, html_text)
     social = parse_social_counts(product)
     item = product.get("usItemId") or product.get("id") or item_id_from_url(product.get("canonicalUrl") or "")
     retailer_sku_name_similar = (
@@ -2163,16 +2251,21 @@ def parse_detail_product(next_data, html_text=None):
         or parse_similar_product_names(next_data, current_item=item)
     )
     visible_star_rating, visible_rating_count = parse_visible_rating_summary_from_html(html_text)
+    product_ratings = format_count_text(product.get("numberOfReviews"))
+    node_ratings = parse_star_rating_count(reviews_node)
+    product_stars = format_star_rating(product.get("averageRating"))
+    node_stars = format_star_rating(reviews_node.get("roundedAverageOverallRating") or reviews_node.get("averageOverallRating"))
+    different_lookup = (product.get("id") and reviews_node.get("lookupId")
+                        and str(product["id"]) != str(reviews_node["lookupId"]))
+    if different_lookup and ((product_ratings and node_ratings and product_ratings != node_ratings)
+                             or (product_stars and node_stars and product_stars != node_stars)):
+        reviews_node = {}
+        node_ratings = node_stars = None
     count_of_reviews = parse_text_review_count(reviews_node, product)
-    count_of_star_ratings = visible_rating_count or parse_star_rating_count(reviews_node)
-    star_rating = (
-        visible_star_rating
-        or format_star_rating(product.get("averageRating") or reviews_node.get("roundedAverageOverallRating") or reviews_node.get("averageOverallRating"))
-        or "No ratings yet"
-    )
-    if count_of_reviews is None and count_of_star_ratings is None:
-        count_of_reviews = "0"
-        count_of_star_ratings = "0"
+    count_of_star_ratings = visible_rating_count or product_ratings or node_ratings
+    star_rating = visible_star_rating or product_stars or node_stars
+    if count_of_star_ratings == "0" and count_of_reviews in (None, "0"):
+        count_of_reviews, star_rating = "0", "No ratings yet"
     return {
         "item": str(item) if item else None,
         "retailer_sku_name": collapse_ws(product.get("name")),
@@ -2180,9 +2273,9 @@ def parse_detail_product(next_data, html_text=None):
         "count_of_reviews": count_of_reviews,
         "star_rating": star_rating,
         "count_of_star_ratings": count_of_star_ratings,
-        "final_sku_price": _price_string(price_info),
-        "original_sku_price": _was_price_string(price_info),
-        "savings": _savings_string(price_info),
+        "final_sku_price": final_price,
+        "original_sku_price": original_price,
+        "savings": savings,
         "discount_type": parse_discount_type(product, price_info),
         "sku_popularity": social["sku_popularity"],
         "number_of_ppl_purchased_yesterday": social["number_of_ppl_purchased_yesterday"],

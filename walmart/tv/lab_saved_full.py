@@ -117,13 +117,18 @@ def recover_saved_full(integrated, connection, output, listing_context, *, only_
             review_conflict = any(previous.get(field) not in (None, '') and normalized.get(field) not in (None, '')
                                   and str(previous[field]) != str(normalized[field])
                                   for field in REVIEW_FIELDS - {'detailed_review_content'})
+            # Do not combine a saved offer's prices with a different or unpriced recovery offer.
+            price_conflict = any(previous.get(field) not in (None, '')
+                                 and (field == 'final_sku_price' or normalized.get(field) not in (None, ''))
+                                 and crawler._money_amount(previous[field]) != crawler._money_amount(normalized.get(field))
+                                 for field in PRICE_FIELDS)
             updated = dict(previous)
             for field in fields:
                 if previous.get(field) not in (None, '') or normalized.get(field) in (None, ''):
                     continue
                 if field in REVIEW_FIELDS and review_conflict:
                     continue
-                if field in PRICE_FIELDS - {'final_sku_price'} and previous.get('final_sku_price') not in (None, ''):
+                if field in PRICE_FIELDS and price_conflict:
                     continue
                 updated[field] = normalized[field]
             if updated != previous:

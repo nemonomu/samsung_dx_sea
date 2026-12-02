@@ -97,6 +97,15 @@ class DetailIdentityFallbackTests(unittest.TestCase):
                         'retailer_sku_name': 'Example Television 55 inch'}
         self.renderer = Mock()
         self.client = WalmartNextDataClient(renderer=self.renderer)
+        fetch_next_data = self.client.fetch_next_data
+
+        def fetch_with_empty_reviews(url, **kwargs):
+            if '/reviews/product/' in url:
+                return {'next_data': {'query': {'id': url.rsplit('/', 1)[-1]}, 'payload': {
+                    'customerReviews': [], 'reviewsWithTextCount': 0, 'totalReviewCount': 0}}}
+            return fetch_next_data(url, **kwargs)
+
+        self.client.fetch_next_data = fetch_with_empty_reviews
         self.client.fetch_zenrows_html = Mock(side_effect=AssertionError('unexpected ZenRows'))
         self.client.fetch_similar_product_names = Mock(return_value={'names': None, 'meta': {}})
 

@@ -185,14 +185,14 @@ class RoutingTests(unittest.TestCase):
                          'btf_route_unavailable')
 
 
-class ReviewPageOneReuseTests(unittest.TestCase):
+class ReviewPageOneVerificationTests(unittest.TestCase):
     def collect(self, total, inline, verified=True, ratings='25', star='4.5'):
         page2 = build_review_url(ITEM, 2, SCOPED_PRODUCT_URL)
         client = FakeNextDataClient({
             page2: review_next_data(ITEM, [f'p2 review {i}' for i in range(10)], 20, 25, 4.5,
                                     conditionGroupCode='2', classType='REGULAR', page='2'),
             build_review_url(ITEM, 1, SCOPED_PRODUCT_URL): review_next_data(
-                ITEM, inline, 20, 25, 4.5, conditionGroupCode='2', classType='REGULAR'),
+                ITEM, inline, int(total), 25, 4.5, conditionGroupCode='2', classType='REGULAR'),
         })
         out = bare_crawler().collect_reviews_next_data(
             ITEM, total, inline, {'product_url': SCOPED_PRODUCT_URL}, star_rating=star, count_of_star_ratings=ratings,
@@ -200,19 +200,19 @@ class ReviewPageOneReuseTests(unittest.TestCase):
             verified_inline=verified)
         return out, client
 
-    def test_verified_inline_skips_page_one_and_keeps_all_twenty(self):
+    def test_verified_inline_still_checks_the_review_page_and_keeps_all_twenty(self):
         inline = [f'p1 review {i}' for i in range(10)]
         (detailed, _, complete), client = self.collect('20', inline)
         self.assertTrue(complete)
         self.assertEqual(detailed.count(' ||| ') + 1, 20)
-        self.assertEqual(client.urls, [build_review_url(ITEM, 2, SCOPED_PRODUCT_URL)])
+        self.assertEqual(client.urls, [build_review_url(ITEM, page, SCOPED_PRODUCT_URL) for page in (1, 2)])
         self.assertTrue(detailed.startswith('review1 - p1 review 0'))
 
-    def test_ten_or_fewer_reviews_need_no_review_request(self):
+    def test_ten_or_fewer_reviews_need_only_one_review_request(self):
         inline = [f'only {i}' for i in range(7)]
         (detailed, _, complete), client = self.collect('7', inline)
         self.assertTrue(complete)
-        self.assertEqual(client.urls, [])
+        self.assertEqual(client.urls, [build_review_url(ITEM, 1, SCOPED_PRODUCT_URL)])
         self.assertEqual(detailed.count(' ||| ') + 1, 7)
 
     def test_unverified_inline_still_fetches_page_one(self):
