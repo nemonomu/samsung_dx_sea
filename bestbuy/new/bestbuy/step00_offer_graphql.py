@@ -1,4 +1,4 @@
-"""REF/LDY PlusX labels from the same GraphQL inputs as Best Buy's PLP.
+"""TV/REF/LDY offer counts for the existing PLP targets.
 
 Rules audited against PLP chunks 9555-03e4c0abcd69bdaa and
 2577.bd77f6fa706e7d58 on 2026-09-17. No DOM traversal or PDP navigation.
@@ -7,18 +7,21 @@ Missing responses are unknown, never zero or a legacy gift/hotOffer count.
 
 import hashlib
 import json
+import os
 import re
+from collections import defaultdict
 from datetime import datetime, timezone
+from urllib.parse import urlencode
 
 
 SOURCE = "graphql_price_experience"
-RULE_VERSION = "plp-plusx-20260917"
+RULE_VERSION = "plp-plusx-20261202"
 COMPONENTS = ("membership", "rebates", "spend_and_get", "top_offers", "cabo_suco", "gifts")
 EVIDENCE_FIELD = "offer_graphql_json"
 
 
 def uses_graphql_offers(category):
-    return str(category or "").strip().upper() in {"REF", "LDY"}
+    return str(category or "").strip().upper() in {"TV", "REF", "LDY"}
 
 
 def add_sponsored_offer_fields(query, category):
@@ -68,7 +71,8 @@ def offer_evidence(row):
         if (not isinstance(parts, dict) or set(parts) != set(COMPONENTS)
                 or any(type(n) is not int or n < 0 for n in parts.values())
                 or not re.fullmatch(r"[a-f0-9]{64}", str(value.get("config_hash", "")))
-                or not re.fullmatch(r"\d{5}", str(value.get("zip_code", "")))):
+                or not re.fullmatch(r"\d{5}", str(value.get("zip_code", "")))
+                or not str(value.get("store_id") or "").isdigit()):
             return {}
         total = sum(parts.values())
         if value.get("count") != (str(total) if total else ""):
@@ -77,22 +81,24 @@ def offer_evidence(row):
 
 
 def normalize_graphql_offer(row, sources=(), category=None):
-    """Change only REF/LDY offer fields; require matching API proof through CSVs.
-
-    Verified zero remains authoritative. A failed request remains blank; an
-    unmarked gift/hot-offer count or old DOM evidence is never a fallback.
-    """
+    """Carry a verified count (including zero) through listing and detail merges."""
     if not uses_graphql_offers(category or row.get("category_key")):
         return row
     proof = offer_evidence(row)
-    if not proof:
+    if proof.get("status") != "verified" and proof.get("reason") not in (
+        "unsupported_personalized_context", "invalid_sku_or_location"
+    ):
         for source in sources:
             if str(source.get("sku_id") or row.get("sku_id") or "") != str(row.get("sku_id") or ""):
                 continue
             candidate = offer_evidence({**source, "sku_id": row.get("sku_id")})
-            if candidate:
+            if candidate.get("status") == "verified" and all(
+                not proof.get(k) or proof[k] == candidate.get(k) for k in ("zip_code", "store_id", "batch_id")
+            ):
                 proof = candidate
                 break
+            if not proof:
+                proof = candidate
     if not proof:
         proof = {"sku_id": str(row.get("sku_id") or ""), "source": SOURCE,
                  "rule_version": RULE_VERSION, "status": "unverified", "reason": "graphql_evidence_missing"}
@@ -122,7 +128,10 @@ def partition_listing_errors(errors):
             index = path.index("product") + 1
             if index < len(path):
                 sibling = path[index]
-        if sibling in ("fulfillmentOptions", "arModels", "openBoxOptions"):
+        unrelated_missing = (sibling in ("notifyMeEligible", "isSmallMediumBusiness")
+                             and index == len(path) - 1
+                             and (error.get("extensions") or {}).get("code") == "NOT_FOUND")
+        if sibling in ("fulfillmentOptions", "arModels", "openBoxOptions") or unrelated_missing:
             unrelated.append(error)
         else:
             blocking.append(error)
@@ -154,6 +163,77 @@ CONFIG_QUERY = {
     "operationName": "PlatmanQuery", "variables": {"key": "price-experience-config"},
     "query": "query PlatmanQuery($key:String!){versionedJsonByKey(key:$key){versionedJsonId json}}",
 }
+
+# Request only inputs consumed by the PLP count, using the listing's variables.
+PRODUCT_QUERY = """query OfferCountProduct($sku: String!, $productPriceInput: ProductItemPriceInput!,
+    $skuOffersInput: ProductSkuOffersInput!, $useDisplayablePriceFields: Boolean!) {
+  productBySkuId(skuId: $sku) {
+    __typename skuId
+    price(input: $productPriceInput) {
+      __typename openBoxCondition showPlusOffers mobileContracts { __typename }
+      icrCode restrictedPriceDisplayMessage @include(if: $useDisplayablePriceFields)
+      isMAP @skip(if: $useDisplayablePriceFields) strictMapIcr @skip(if: $useDisplayablePriceFields)
+      priceWithCart { giftSkus { skuId } } giftSkus { skuId } whatIfPrice { __typename }
+      isEcoRebateEligible spendAndGetCabosAvailable { __typename }
+      tieredOffersTracking { __typename } customerSelectedDiscountsAvailable { __typename }
+    }
+    offers(input: $skuOffersInput) { offers { offerId offerType hotOffer complexMemberOffer } }
+  }
+}"""
+
+
+def listing_error_sku(error, data):
+    """Resolve GraphQL list indices against the original response, before de-duplication."""
+    node = data
+    for key in error.get("path") or []:
+        try:
+            node = node[key]
+        except (KeyError, IndexError, TypeError):
+            break
+        if key == "product" and isinstance(node, dict) and node.get("skuId"):
+            return str(node["skuId"])
+        if isinstance(node, dict) and isinstance(node.get("product"), dict) and node["product"].get("skuId"):
+            return str(node["product"]["skuId"])
+    return None
+
+
+def offer_button_request(sku, zip_code, store_id):
+    # condition=ANY selects the open-box option even on some new-product cards.
+    return {"operationName": "OfferPurchaseOption", "variables": {"fulfillmentOptionsInput": {
+        "sku": sku, "buttonState": {"context": "PLP", "destinationZipCode": zip_code, "storeId": store_id},
+        "delivery": {"deliveryDateOption": "EARLIEST_AVAILABLE_DATE", "destinationZipCode": zip_code},
+        "shipping": {"destinationZipCode": zip_code},
+        "inStorePickup": {"searchNearby": True, "showNearbyLocations": False, "storeId": store_id},
+    }}}
+
+
+def primary_open_box(response, sku):
+    for error in response.get("errors") or []:
+        path = error.get("path") or []
+        if len(path) < 2 or path[:2] == ["fulfillmentOptions", "buttonStates"]:
+            raise UnverifiedOffer("purchase_option_error")
+    options = required(response.get("data") or {}, "fulfillmentOptions", dict)
+    buttons = [b for b in required(options, "buttonStates", list)
+               if str(b.get("skuId")) == sku and b.get("condition") == "NEW"]
+    if len(buttons) != 1 or not buttons[0].get("buttonState"):
+        raise UnverifiedOffer("missing_purchase_option")
+    if buttons[0]["buttonState"] == "SEE_ALL_OPTIONS":
+        if buttons[0].get("displayText") != "Shop Open-Box":
+            raise UnverifiedOffer("ambiguous_purchase_option")
+        return True
+    return False
+
+
+def hidden_price(price, displayable):
+    # Guest PLP, before a customer taps to reveal a restricted price.
+    code = required(price, "icrCode", str, nullable=True)
+    if displayable:
+        restricted = required(price, "restrictedPriceDisplayMessage", str, nullable=True) is not None
+    else:
+        mapped = required(price, "isMAP", bool, nullable=True)
+        strict = required(price, "strictMapIcr", bool, nullable=True)
+        restricted = mapped or strict
+    return bool(restricted or price.get("isMAP") or price.get("strictMapIcr") or code in ("1", "2", "3"))
 
 class UnverifiedOffer(ValueError):
     pass
@@ -195,6 +275,13 @@ def merge_config(value):
 def js_truthy(value):
     # JS empty objects/arrays are truthy (Python's are not).
     return value is not None and value is not False and value != "" and value != 0
+
+
+def guest_offer_context(variables):
+    price_input = variables.get("productPriceInput")
+    return (isinstance(price_input, dict) and not variables.get("isBestbuyMember")
+            and not any(price_input.get(key) for key in (
+                "customerId", "planPaidMemberType", "selectedCabo", "selectedSuco", "customerAttributes")))
 
 
 def eligible_offers(product, config):
@@ -302,8 +389,8 @@ def count_components(product, config, content, rebates, zip_code):
     if config["plusX.caboSuco.enabled"]:
         components["cabo_suco"] = int(js_truthy(required(price, "customerSelectedDiscountsAvailable", dict, nullable=True)))
     if config["plusX.giftWithPurchase.enabled"]:
-        cart = required(price, "priceWithCart", dict, nullable=True)
-        gifts = required(cart, "giftSkus", list, nullable=True) if cart is not None else None
+        cart = required(price, "priceWithCart", dict, nullable=True) if "priceWithCart" in price else None
+        gifts = required(cart, "giftSkus", list, nullable=True) if cart is not None and "giftSkus" in cart else None
         if gifts is None:
             gifts = required(price, "giftSkus", list, nullable=True)
         if any(not isinstance(g, dict) or not g.get("skuId") for g in gifts or []):
@@ -329,11 +416,15 @@ def count_components(product, config, content, rebates, zip_code):
 
 
 def browser_fetch(browser, payload, timeout):
-    script = (
-        "return fetch('/gateway/graphql', {method:'POST', credentials:'include',"
+    if payload["operationName"] == "OfferPurchaseOption":
+        url = "/gateway/graphql/fulfillment?" + urlencode({"variables": json.dumps(payload["variables"], separators=(",", ":"))})
+        call = f"fetch({json.dumps(url)}, {{credentials:'include'}})"
+    else:
+        call = ("fetch('/gateway/graphql', {method:'POST', credentials:'include',"
         "headers:{'accept':'application/json','content-type':'application/json'},"
-        f"body:JSON.stringify({json.dumps(payload, ensure_ascii=False)})"
-        "}).then(async r=>JSON.stringify({status:r.status,body:await r.text()}))"
+        f"body:JSON.stringify({json.dumps(payload, ensure_ascii=False)})}})")
+    script = (
+        "return " + call + ".then(async r=>JSON.stringify({status:r.status,body:await r.text()}))"
         ".catch(e=>JSON.stringify({error:String(e)}));"
     )
     envelope = browser.run_js(script, timeout=timeout)
@@ -345,8 +436,8 @@ def browser_fetch(browser, payload, timeout):
     return json.loads(body) if isinstance(body, str) else body
 
 
-def collect_graphql_offers(rows, payload, browser, timeout=30, fetch=None, listing_errors=()):
-    """Reuse listing products; fetch config/support, never re-query SKU products.
+def collect_graphql_offers(rows, payload, browser, timeout=30, fetch=None, listing_errors=(), listing_data=None):
+    """Count PLP offers in place; repeat only incomplete product lookups by SKU.
 
     Keep request/response proof in the caller's page_offers.json. An error in a
     content/rebate alias invalidates only SKUs that depend on that alias.
@@ -356,20 +447,30 @@ def collect_graphql_offers(rows, payload, browser, timeout=30, fetch=None, listi
               "observed_at": datetime.now(timezone.utc).isoformat(), "requests": [], "evidence": {},
               "product_source": "listing_graphql_raw_product_json"}
     skus = sorted({str(row.get("sku_id") or "") for row in rows})
+    variables = payload.get("variables") or {}
+    zip_code = variables.get("destinationZipCode")
+    store_id = str(variables.get("locationId") or "")
+    batch_id = os.getenv("BESTBUY_BATCH_ID")
+    report.update(zip_code=zip_code, store_id=store_id)
 
     def request(value):
         response = {}
         for attempt in range(2):
-            safe_variables = {k: v for k, v in value.get("variables", {}).items() if k != "priceInput"}
-            if "priceInput" in value.get("variables", {}):
-                safe_variables["priceInput"] = {k: v for k, v in value["variables"]["priceInput"].items()
+            safe_variables = dict(value.get("variables", {}))
+            if "productPriceInput" in safe_variables:
+                safe_variables["productPriceInput"] = {k: v for k, v in safe_variables["productPriceInput"].items()
                                                if k not in {"visitorId", "customerId", "customerAttributes"}}
             entry = {"operation": value["operationName"], "attempt": attempt + 1,
-                     "query": value["query"], "variables": safe_variables}
+                     "query": value.get("query", ""), "variables": safe_variables}
             report["requests"].append(entry)
             try:
                 response = fetch(value)
-                entry["response"] = response
+                if value["operationName"] == "OfferPurchaseOption":
+                    options = (response.get("data") or {}).get("fulfillmentOptions") or {}
+                    entry["response"] = {"data": {"fulfillmentOptions": {"buttonStates": options.get("buttonStates")}},
+                                         "errors": response.get("errors", [])}
+                else:
+                    entry["response"] = response
                 if not isinstance(response, dict) or not isinstance(response.get("data"), dict):
                     raise UnverifiedOffer("missing_graphql_data")
                 if not response.get("errors"):
@@ -390,24 +491,28 @@ def collect_graphql_offers(rows, payload, browser, timeout=30, fetch=None, listi
 
     def evidence(sku, **fields):
         return {"sku_id": sku, "source": SOURCE, "rule_version": RULE_VERSION,
-                "observed_at": report["observed_at"], **fields}
+                "observed_at": report["observed_at"], "zip_code": report.get("zip_code"),
+                "store_id": report.get("store_id"), "batch_id": batch_id, **fields}
 
     try:
+        price_input = dict(required(variables, "productPriceInput", dict))
+        if not guest_offer_context(variables):
+            raise UnverifiedOffer("unsupported_personalized_context")
         # Price/offer errors can masquerade as valid nulls. Unrelated sibling
         # fields may fail independently without invalidating the offer inputs.
         blocking, unrelated = partition_listing_errors(listing_errors)
         report["ignored_listing_errors"] = unrelated
+        affected = set()
         if blocking:
             report["listing_errors"] = blocking
-            raise UnverifiedOffer("listing_graphql_errors")
-        variables = payload.get("variables") or {}
-        price_input = dict(required(variables, "productPriceInput", dict))
-        if any(price_input.get(k) for k in ("customerId", "planPaidMemberType", "selectedCabo",
-                                           "selectedSuco", "customerAttributes")) or variables.get("isBestbuyMember"):
-            raise UnverifiedOffer("unsupported_personalized_context")
-        zip_code = required(variables, "destinationZipCode", str)
-        if not re.fullmatch(r"\d{5}", zip_code) or any(not re.fullmatch(r"\d+", sku) for sku in skus):
-            raise UnverifiedOffer("invalid_sku_or_zip")
+            for error in blocking:
+                sku = listing_error_sku(error, listing_data)
+                if not sku:
+                    raise UnverifiedOffer("listing_graphql_errors")
+                affected.add(sku)
+        displayable = required(variables, "useDisplayablePriceFields", bool)
+        if not store_id.isdigit() or not re.fullmatch(r"\d{5}", zip_code or "") or any(not re.fullmatch(r"\d+", sku) for sku in skus):
+            raise UnverifiedOffer("invalid_sku_or_location")
         config_response = request(CONFIG_QUERY)
         config_record = alias(config_response, "versionedJsonByKey")
         config = merge_config(required(config_record, "json", dict))
@@ -436,9 +541,46 @@ def collect_graphql_offers(rows, payload, browser, timeout=30, fetch=None, listi
             except (ValueError, TypeError) as exc:
                 invalid[sku] = str(exc)
         report["listing_product_count"] = len(by_sku)
+        suppressed = set()
+        for sku in skus:
+            try:
+                open_box = primary_open_box(request(offer_button_request(sku, zip_code, store_id)), sku)
+            except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                invalid[sku] = str(exc)
+                continue
+            if open_box:
+                suppressed.add(sku)
+                invalid.pop(sku, None)
+                continue
+            for attempt in range(2):
+                try:
+                    if attempt:
+                        inputs = {k: variables[k] for k in ("productPriceInput", "skuOffersInput", "useDisplayablePriceFields")}
+                        response = request({"operationName": "OfferCountProduct", "query": PRODUCT_QUERY,
+                                            "variables": {**inputs, "sku": sku}})
+                        product = alias(response, "productBySkuId")
+                        if not isinstance(product, dict) or str(product.get("skuId")) != sku:
+                            raise UnverifiedOffer("product_retry_sku_mismatch")
+                        by_sku[sku] = product
+                    elif sku in invalid or sku in affected:
+                        raise UnverifiedOffer(invalid.get(sku, "listing_graphql_errors"))
+                    product = by_sku[sku]
+                    price = required(product, "price", dict)
+                    if price.get("showPlusOffers") is False or price.get("openBoxCondition") is not None or hidden_price(price, displayable):
+                        suppressed.add(sku)
+                    else:
+                        # Validate all required product inputs before fetching dependent
+                        # content and rebates. Their real values are used below.
+                        count_components(product, config, defaultdict(int), defaultdict(int), zip_code)
+                    invalid.pop(sku, None)
+                    break
+                except (KeyError, ValueError, TypeError, AttributeError) as exc:
+                    invalid[sku] = str(exc)
+                    if not attempt:
+                        report.setdefault("product_retry_reasons", {})[sku] = str(exc)
         fields, offer_ids, rebate_skus = [], set(), set()
         for sku in skus:
-            if sku in invalid:
+            if sku in invalid or sku in suppressed:
                 continue
             try:
                 product = by_sku[sku]
@@ -487,7 +629,8 @@ def collect_graphql_offers(rows, payload, browser, timeout=30, fetch=None, listi
             try:
                 if sku in invalid:
                     raise UnverifiedOffer(invalid[sku])
-                components = count_components(by_sku[sku], config, content, rebates, zip_code)
+                components = (dict.fromkeys(COMPONENTS, 0) if sku in suppressed else
+                              count_components(by_sku[sku], config, content, rebates, zip_code))
                 count = sum(components.values())
                 report["evidence"][sku] = evidence(sku, status="verified", count=str(count) if count else "",
                     components=components, config_hash=config_hash, zip_code=zip_code)
@@ -497,7 +640,14 @@ def collect_graphql_offers(rows, payload, browser, timeout=30, fetch=None, listi
         report["evidence"] = {sku: evidence(sku, status="unverified", reason=str(exc)) for sku in skus}
     for row in rows:
         proof = report["evidence"][str(row.get("sku_id") or "")]
-        row["offer_graphql_json"] = json.dumps(proof, ensure_ascii=False, separators=(",", ":"))
+        previous = offer_evidence(row)
+        if (proof["status"] == "unverified" and previous.get("status") == "verified"
+                and previous["zip_code"] == zip_code and previous["store_id"] == store_id
+                and previous.get("batch_id") == batch_id
+                and proof["reason"] != "unsupported_personalized_context"):
+            report.setdefault("preserved_verified_skus", []).append(proof["sku_id"])
+            proof = previous
+        row[EVIDENCE_FIELD] = json.dumps(proof, ensure_ascii=False, separators=(",", ":"))
         row["offer"] = row["offer_count"] = proof.get("count", "") if proof["status"] == "verified" else ""
     report["complete"] = all(e["status"] == "verified" for e in report["evidence"].values())
     report["reason"] = "graphql_verified" if report["complete"] else "graphql_offer_unverified"

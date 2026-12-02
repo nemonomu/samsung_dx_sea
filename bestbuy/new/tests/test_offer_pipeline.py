@@ -11,6 +11,7 @@ import types
 import unittest
 from contextlib import redirect_stdout
 from pathlib import Path
+from urllib.parse import parse_qs, urlsplit
 from unittest.mock import patch
 
 os.environ.setdefault("BESTBUY_CATEGORY", "TV")
@@ -37,17 +38,41 @@ class ApiBrowser:
 
     def run_js(self, script, timeout=None):
         self.calls.append(script)
-        raw = script.split("JSON.stringify(", 1)[1]
-        request, _ = json.JSONDecoder().raw_decode(raw)
+        if "/gateway/graphql/fulfillment?" in script:
+            url, _ = json.JSONDecoder().raw_decode(script.split("fetch(", 1)[1])
+            request = {"operationName": "OfferPurchaseOption",
+                       "variables": json.loads(parse_qs(urlsplit(url).query)["variables"][0])}
+        else:
+            raw = script.split("JSON.stringify(", 1)[1]
+            request, _ = json.JSONDecoder().raw_decode(raw)
         body = {"data": {"listing": True}} if request["operationName"] == "Listing" else self.replay(request)
         return json.dumps({"status": 200, "contentType": "application/json", "body": json.dumps(body)})
 
 
 class OfferPipelineTests(unittest.TestCase):
-    def test_real_listing_template_adds_price_fragment_only_for_ref_ldy_media(self):
+    def test_selected_offer_recovery_requests_only_pending_ranked_skus(self):
+        saved = collect(Replay())[0][0]
+        target = {"sku_id": "6486389", "main_rank": 7, "raw_product_json": {"price": None}}
+        rows = [dict(saved, main_rank=6), target]
+        fresh = product(target["sku_id"], member=True)
+        replay = Replay([fresh])
+        replay.retry_products[target["sku_id"]] = fresh
+        browser = ApiBrowser(replay)
+        with patch.object(final, "CATEGORY", "TV"), patch.object(listing, "load_product_list_operation"), \
+                patch.object(listing, "prepare_product_list_payload", return_value=PAYLOAD), \
+                patch.object(listing, "create_browser_graphql_page", return_value=browser), \
+                patch.object(listing, "initialize_browser_graphql_session"), patch.object(listing, "close_browser_graphql_page") as close:
+            final.complete_selected_offers(rows)
+        self.assertEqual([(r["main_rank"], r["offer"]) for r in rows], [(6, "1"), (7, "2")])
+        self.assertEqual(target["raw_product_json"], {"price": None})
+        self.assertEqual([q["variables"]["sku"] for q in replay.calls if q["operationName"] == "OfferCountProduct"],
+                         ["6486389"])
+        close.assert_called_once_with(browser)
+
+    def test_real_listing_template_adds_price_fragment_for_tv_ref_ldy_media(self):
         operation = json.loads((Path(__file__).resolve().parents[1] / "references/page_001_request.json").read_text(encoding="utf-8"))
         original = copy.deepcopy(operation)
-        with patch.multiple(listing, CATEGORY="TV", SANITIZE_PRODUCT_LIST_QUERY=False,
+        with patch.multiple(listing, CATEGORY="HHP", SANITIZE_PRODUCT_LIST_QUERY=False,
                             STRIP_PRODUCT_LIST_FULFILLMENT=False):
             baseline = listing.prepare_product_list_payload(operation, 1)
         for category in ("REF", "LDY", "TV", "HHP"):
@@ -56,7 +81,7 @@ class OfferPipelineTests(unittest.TestCase):
                     STRIP_PRODUCT_LIST_FULFILLMENT=False):
                 payload = listing.prepare_product_list_payload(operation, 1)
             self.assertEqual(payload["variables"], baseline["variables"])
-            if category in {"REF", "LDY"}:
+            if category in {"TV", "REF", "LDY"}:
                 added = "product{...PlpViewSearchProductInfoFragment ...PriceExperienceInit_Product}"
                 self.assertEqual(payload["query"].count(added), 1)
                 self.assertEqual(payload["query"].replace(added, "product{...PlpViewSearchProductInfoFragment}"), baseline["query"])
@@ -69,7 +94,7 @@ class OfferPipelineTests(unittest.TestCase):
         for query in ("query Q { skuId }", "fragment PriceExperienceInit_Product on Product{skuId}"):
             with self.assertRaisesRegex(ValueError, "sponsored_offer_query_"):
                 api.add_sponsored_offer_fields(query, "REF")
-            self.assertEqual(api.add_sponsored_offer_fields(query, "TV"), query)
+            self.assertEqual(api.add_sponsored_offer_fields(query, "HHP"), query)
 
     def test_sponsored_only_price_data_reaches_offer_without_changing_selected_rows(self):
         # Controlled response fixture for the added selection, not live acceptance.
@@ -91,8 +116,8 @@ class OfferPipelineTests(unittest.TestCase):
         del sponsored["price"]
         rows[0]["raw_product_json"] = json.dumps(sponsored)
         api.collect_graphql_offers(rows, PAYLOAD, None, fetch=Replay([sponsored]))
-        self.assertEqual(rows[0]["offer"], "")
-        self.assertIn("missing_price", api.offer_evidence(rows[0])["reason"])
+        self.assertEqual(rows[0]["offer"], "2")
+        self.assertEqual(api.offer_evidence(rows[0])["status"], "verified")
 
     def listing_page(self, category, replay):
         rows = [{"sku_id": p["skuId"], "category_key": category, "offer_count": "1",
@@ -109,15 +134,15 @@ class OfferPipelineTests(unittest.TestCase):
             report = json.loads(reports[0].read_text(encoding="utf-8")) if reports else None
         return result, meta, report, browser
 
-    def test_ref_ldy_use_existing_graphql_session_and_carry_proof_to_final_csv(self):
-        for category in ("REF", "LDY"):
+    def test_tv_ref_ldy_use_existing_graphql_session_and_carry_proof_to_final_csv(self):
+        for category in ("TV", "REF", "LDY"):
             with self.subTest(category=category):
                 replay = Replay([product(), product("6486389", tier=True), product("6506246", tier=True, member=True)])
                 rows, meta, report, browser = self.listing_page(category, replay)
                 self.assertEqual(meta["offer_graphql_verified_rows"], 3)
-                self.assertEqual(meta["offer_graphql_request_count"], 2)
+                self.assertEqual(meta["offer_graphql_request_count"], 5)
                 self.assertTrue(report["complete"])
-                self.assertEqual(len(browser.calls), 3)
+                self.assertEqual(len(browser.calls), 6)
                 normalized = [targets.normalize_existing_listing_row(row) for row in rows]
                 self.assertEqual([row["offer"] for row in normalized], ["1", "2", "3"])
                 self.assertEqual([row["customer_price"] for row in normalized], ["123.45"] * 3)
@@ -140,8 +165,8 @@ class OfferPipelineTests(unittest.TestCase):
                 self.assertEqual([final_offer(row, [{"price": {"giftSkus": [{}]}}]) for row in persisted], ["1", "2", "3"])
                 self.assertEqual([r["sku_id"] for r in persisted], [r["sku_id"] for r in rows])
 
-    def test_tv_hhp_keep_legacy_offer_without_extra_requests(self):
-        for category in ("TV", "HHP"):
+    def test_other_categories_keep_legacy_offer_without_extra_requests(self):
+        for category in ("HHP",):
             rows, meta, report, browser = self.listing_page(category, Replay())
             self.assertEqual(len(browser.calls), 1)
             self.assertIsNone(report)
@@ -172,11 +197,11 @@ class OfferPipelineTests(unittest.TestCase):
         zero = collect(Replay([p]))[0][0]
         unknown = api.normalize_graphql_offer({"sku_id": "6472693", "category_key": "REF", "offer": "9"})
         positive = collect(Replay())[0][0]
-        for row in (zero, unknown):
+        for row, expected in ((zero, ""), (unknown, "1")):
             with patch.object(final, "CATEGORY", "REF"):
                 result = final.enrich_rows([row], {"6472693": positive}, {}, {}, {"6472693": positive})[0]
-            self.assertEqual(result["offer"], "")
-            self.assertEqual(final_offer(result, [product()]), "")
+            self.assertEqual(result["offer"], expected)
+            self.assertEqual(final_offer(result, [product()]), expected)
         self.assertEqual(api.offer_evidence(zero)["status"], "verified")
         self.assertEqual(api.offer_evidence(unknown)["status"], "unverified")
 
