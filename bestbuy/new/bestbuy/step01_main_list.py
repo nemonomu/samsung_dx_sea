@@ -1901,10 +1901,12 @@ def browser_graphql_fetch_once(page, payload, browser_page):
     offer_counts = {}
     offer_path = raw_dir / f"{stem}_offers.json"
     if rows and uses_graphql_offers(CATEGORY):
-        offer_report = collect_graphql_offers(rows, payload, browser_page, timeout=BROWSER_GRAPHQL_JS_TIMEOUT,
-                                             listing_errors=graph.get("errors") or ())
+        offer_rows = [r for r in rows if r.get("container_type") == "organic_product"
+                      or (RUN_ID != "bsr" and r.get("container_type") == "sponsored_ingrid")]
+        offer_report = collect_graphql_offers(offer_rows, payload, browser_page, timeout=BROWSER_GRAPHQL_JS_TIMEOUT,
+                                             listing_errors=graph.get("errors") or (), listing_data=graph.get("data"))
         offer_path.write_text(json.dumps(offer_report, indent=2, ensure_ascii=False), encoding="utf-8")
-        for row in rows:
+        for row in offer_rows:
             evidence = json.loads(row["offer_graphql_json"])
             offer_counts[evidence["status"]] = offer_counts.get(evidence["status"], 0) + 1
         print(f"page={page:03d} offer_graphql={offer_counts} reason={offer_report['reason']}", flush=True)

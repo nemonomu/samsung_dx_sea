@@ -190,7 +190,8 @@ class TargetOrEndTests(unittest.TestCase):
                 rank.main()
                 final = self.load_production("step07_final_targets")
                 final.MAIN_INPUT = main_path
-                final.main()
+                with patch.object(final, "complete_selected_offers"):
+                    final.main()
                 manifest = common.read_json(final.OUTPUT_CSV.with_suffix(".manifest.json"))
                 self.assertEqual(manifest["final_unique_sku_count"], 80)
                 self.assertTrue(manifest["main_exhausted"])

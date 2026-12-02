@@ -53,7 +53,7 @@ CONFIG = {
 PAYLOAD = {"variables": {"productPriceInput": {
     "salesChannel": "LargeView", "customerId": "", "planPaidMemberType": None,
     "usePriceWithCart": True, "context": "plp", "displayLocation": "medium-plp"},
-    "destinationZipCode": "10010", "isBestbuyMember": False,
+    "destinationZipCode": "10010", "locationId": "482", "useDisplayablePriceFields": True, "isBestbuyMember": False,
     "skuOffersInput": {"salesChannel": "LargeView", "effectivePlanPaidMemberType": None,
                        "maxOffers": 10, "checkmarkMessagingRequired": True, "filterFinanceMinPurchaseAmount": False}}}
 
@@ -61,7 +61,7 @@ PAYLOAD = {"variables": {"productPriceInput": {
 def product(sku="6472693", tier=False, member=False):
     return {"__typename": "Product", "skuId": sku,
             "price": {"__typename": "ItemPrice", "showPlusOffers": True,
-                      "openBoxCondition": None, "mobileContracts": [],
+                      "openBoxCondition": None, "mobileContracts": [], "restrictedPriceDisplayMessage": None, "icrCode": None,
                       "giftSkus": [{"skuId": "6597154", "quantity": 1}], "priceWithCart": None,
                       "whatIfPrice": {"planPaidMember2": {"price": 1140.99, "savings": 109},
                                       "planPaidMember3": {"price": 1140.99, "savings": 109}} if member else None,
@@ -84,6 +84,8 @@ class Replay:
         self.support.update({"r" + p["skuId"]: {"skuId": p["skuId"], "ecoRebates": None} for p in self.products})
         self.calls = []
         self.errors = []
+        self.buttons = {}
+        self.retry_products = {}
 
     def __call__(self, request):
         self.calls.append(copy.deepcopy(request))
@@ -92,6 +94,16 @@ class Replay:
             return {"data": {"versionedJsonByKey": {"versionedJsonId": "fixture", "json": self.config}}}
         if operation == "OfferCountContent":
             return {"data": self.support, "errors": self.errors}
+        if operation == "OfferPurchaseOption":
+            inputs = request["variables"]["fulfillmentOptionsInput"]
+            assert inputs["buttonState"] == {"context": "PLP", "destinationZipCode": "10010", "storeId": "482"}
+            assert "condition" not in inputs
+            sku = inputs["sku"]
+            state, text = self.buttons.get(sku, ("ADD_TO_CART", "Add to Cart"))
+            return {"data": {"fulfillmentOptions": {"buttonStates": [
+                {"skuId": sku, "condition": "NEW", "buttonState": state, "displayText": text}]}}}
+        if operation == "OfferCountProduct":
+            return {"data": {"productBySkuId": self.retry_products.get(request["variables"]["sku"])}}
         raise AssertionError(operation)
 
 
@@ -105,12 +117,59 @@ def collect(replay, skus=None):
 
 
 class GraphqlOfferTests(unittest.TestCase):
+    def test_guest_card_visibility_and_three_distinct_benefits(self):
+        p = product(member=True)
+        replay = Replay([p])
+        replay.support["o0"] = timeline()
+        sku = p["skuId"]
+        for button in (("ADD_TO_CART", "Add to Cart"), ("SOLD_OUT", "Unavailable"),
+                       ("CHECK_STORES", "Find a Store")):
+            replay.buttons[sku] = button
+            self.assertEqual(collect(replay)[0][0]["offer"], "3")
+        replay.buttons[sku] = ("SEE_ALL_OPTIONS", "Shop Open-Box")
+        self.assertEqual(collect(replay)[0][0]["offer"], "")
+        replay.buttons[sku] = ("SEE_ALL_OPTIONS", "See all options")
+        self.assertFalse(collect(replay)[1]["complete"])
+        replay.buttons.clear()
+        for field, value in (("restrictedPriceDisplayMessage", "See price in cart"),
+                             ("restrictedPriceDisplayMessage", "See details in checkout"), ("icrCode", "3")):
+            replay.products[0]["price"] = {**p["price"], field: value}
+            rows, report = collect(replay)
+            self.assertTrue(report["complete"])
+            self.assertEqual(rows[0]["offer"], "")
+
+    def test_listing_errors_retry_only_affected_sku(self):
+        first, second = product(), product("6486389", member=True)
+        replay = Replay([first, second])
+        rows = [{"sku_id": p["skuId"], "raw_product_json": p} for p in (first, second)]
+        data = {"detailedProductSearch": {"documents": [{"product": first}, {"product": second}]}}
+        prefix = ["detailedProductSearch", "documents"]
+        errors = [{"path": prefix + [0, "product", field], "extensions": {"code": "NOT_FOUND"}}
+                  for field in ("notifyMeEligible", "isSmallMediumBusiness")]
+        errors.append({"path": prefix + [1, "product", "offers"]})
+        fresh = product(second["skuId"])
+        fresh["price"]["giftSkus"] = []
+        replay.retry_products[second["skuId"]] = fresh
+        report = api.collect_graphql_offers(rows, PAYLOAD, None, fetch=replay, listing_errors=errors, listing_data=data)
+        self.assertTrue(report["complete"])
+        self.assertEqual([r["offer"] for r in rows], ["1", ""])
+        self.assertEqual([q["variables"]["sku"] for q in replay.calls if q["operationName"] == "OfferCountProduct"],
+                         [second["skuId"]])
+        for err in errors[:2]:
+            changed_code = {**err, "extensions": {"code": "FORBIDDEN"}}
+            self.assertEqual(api.partition_listing_errors([changed_code])[0], [changed_code])
+
     def test_captured_rdp_responses_preserve_one_two_three_with_absent_content(self):
         fixture = json.loads((Path(__file__).parent / "fixtures/offer_ref_rdp_20260917.json").read_text(encoding="utf-8"))
         replay = Replay(fixture["products"], fixture["config"])
+        # The old fixture projected only benefit fields. Supply ordinary visible-price
+        # and store inputs for this replay, without modifying the captured fixture.
+        for p in replay.products:
+            p["price"].update(icrCode=None, restrictedPriceDisplayMessage=None)
+        fixture["payload"]["variables"].update(locationId="482", useDisplayablePriceFields=True)
         replay.support = fixture["support"]["data"]
         replay.errors = fixture["support"]["errors"]
-        rows = [{"sku_id": p["skuId"], "category_key": "REF", "raw_product_json": json.dumps(p)} for p in fixture["products"]]
+        rows = [{"sku_id": p["skuId"], "category_key": "REF", "raw_product_json": json.dumps(p)} for p in replay.products]
         report = api.collect_graphql_offers(rows, fixture["payload"], None, fetch=replay)
         self.assertTrue(report["complete"])
         self.assertEqual([r["offer"] for r in rows], fixture["expected_counts"])
@@ -140,10 +199,10 @@ class GraphqlOfferTests(unittest.TestCase):
         rows, report = collect(replay)
         self.assertTrue(report["complete"])
         self.assertEqual([r["offer"] for r in rows], ["1", "2", "3"])
-        self.assertEqual(len(replay.calls), 2)
+        self.assertEqual(len(replay.calls), 5)
         self.assertEqual(report["product_source"], "listing_graphql_raw_product_json")
-        self.assertEqual([c["operationName"] for c in replay.calls], ["PlatmanQuery", "OfferCountContent"])
-        for category in ("REF", "LDY"):
+        self.assertEqual([c["operationName"] for c in replay.calls], ["PlatmanQuery"] + ["OfferPurchaseOption"] * 3 + ["OfferCountContent"])
+        for category in ("TV", "REF", "LDY"):
             for row, expected in zip(rows, ("1", "2", "3")):
                 target = {**row, "category_key": category}
                 self.assertEqual(final_offer(target, [{"price": {"giftSkus": [{}]}}]), expected)
@@ -217,7 +276,7 @@ class GraphqlOfferTests(unittest.TestCase):
 
     def test_missing_any_required_field_never_becomes_one(self):
         for key in product()["price"]:
-            if key == "__typename":
+            if key in ("__typename", "priceWithCart"):
                 continue
             p = product()
             del p["price"][key]
@@ -240,7 +299,7 @@ class GraphqlOfferTests(unittest.TestCase):
         rows, report = collect(replay)
         self.assertEqual([r["offer"] for r in rows], ["", "2"])
         self.assertFalse(report["complete"])
-        self.assertEqual(len(replay.calls), 3)  # One bounded support retry.
+        self.assertEqual(len(replay.calls), 5)  # Two purchase options and one bounded support retry.
 
     def test_failed_graphql_and_config_fail_closed(self):
         rows = [{"sku_id": "6472693", "offer": "1"}]
@@ -267,7 +326,7 @@ class GraphqlOfferTests(unittest.TestCase):
         rows = [{"sku_id": "6472693", "raw_product_json": json.dumps(product())}]
         report = api.collect_graphql_offers(rows, PAYLOAD, None, fetch=flaky)
         self.assertTrue(report["complete"])
-        self.assertEqual(count, 3)
+        self.assertEqual(count, 4)
 
     def test_real_listing_nullable_fields_are_valid(self):
         p = product("6467055")
@@ -318,7 +377,7 @@ class GraphqlOfferTests(unittest.TestCase):
             {"path": ["detailedProductSearch", "documents", 0, "product", "arModels"]}])
         self.assertFalse(report["complete"])
         self.assertEqual(rows[0]["offer"], "")
-        self.assertIn("missing_price", rows[0]["offer_graphql_json"])
+        self.assertIn("product_retry_sku_mismatch", rows[0]["offer_graphql_json"])
 
     def test_listing_context_missing_fields_and_wrong_sku_fail_closed(self):
         for raw in (None, "invalid JSON", json.dumps(product("6506246")), json.dumps({"skuId": "6472693"})):
@@ -362,13 +421,17 @@ class GraphqlOfferTests(unittest.TestCase):
         self.assertFalse(report["complete"])
         self.assertEqual(rows[0]["offer"], "")
         self.assertEqual(replay.calls, [])
+        guest = collect(Replay())[0][0]
+        self.assertEqual(api.normalize_graphql_offer(rows[0], [guest], category="TV")["offer"], "")
 
-    def test_null_cart_gifts_fall_back_but_malformed_cart_does_not(self):
+    def test_null_or_missing_cart_gifts_fall_back(self):
         p = product()
         p["price"]["priceWithCart"] = {"giftSkus": None}
         self.assertEqual(collect(Replay([p]))[0][0]["offer"], "1")
         p["price"]["priceWithCart"] = {}
-        self.assertFalse(collect(Replay([p]))[1]["complete"])
+        self.assertEqual(collect(Replay([p]))[0][0]["offer"], "1")
+        del p["price"]["priceWithCart"]
+        self.assertEqual(collect(Replay([p]))[0][0]["offer"], "1")
 
     def test_conflicting_offer_ids_fail_closed(self):
         p = product()

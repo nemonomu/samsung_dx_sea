@@ -8,7 +8,10 @@ from pathlib import Path
 from urllib.parse import urlparse
 
 from .step00_availability_policy import inactive_availability_fields
-from .step00_offer_graphql import EVIDENCE_FIELD, normalize_graphql_offer, uses_graphql_offers
+from .step00_offer_graphql import (
+    EVIDENCE_FIELD, collect_graphql_offers, guest_offer_context, normalize_graphql_offer,
+    offer_evidence, uses_graphql_offers,
+)
 from .step00_config import DEFAULT_BESTBUY_RUN_ROOT, KRW_PER_USD, bestbuy_category, old_pdp_url, rel_path
 
 RUN_DATE = os.getenv("BESTBUY_RUN_DATE", datetime.now().strftime("%Y%m%d"))
@@ -672,6 +675,51 @@ def product_list_fields():
     ]
 
 
+def complete_selected_offers(rows):
+    """Resolve missing PLP evidence for already-ranked targets, including source-only SKUs."""
+    if not uses_graphql_offers(CATEGORY):
+        return
+    pending = [row for row in rows if offer_evidence(row).get("status") != "verified"]
+    if not pending:
+        return
+    batch_id = os.getenv("BESTBUY_BATCH_ID")
+    previous = ({row["sku_id"]: row for row in load_rows(OUTPUT_CSV)
+                 if row.get("category_key") == CATEGORY and offer_evidence(row).get("batch_id") == batch_id}
+                if batch_id and OUTPUT_CSV.exists() else {})
+    page = None
+    try:
+        from . import step01_main_list as listing
+        payload = listing.prepare_product_list_payload(listing.load_product_list_operation(), 1)
+        variables = payload["variables"]
+        for row in pending:
+            saved = previous.get(row["sku_id"], {})
+            proof = offer_evidence(saved)
+            if (proof.get("status") == "verified" and guest_offer_context(variables)
+                    and proof["zip_code"] == variables["destinationZipCode"]
+                    and proof["store_id"] == str(variables["locationId"])):
+                normalize_graphql_offer(row, [saved], category=CATEGORY)
+        pending = [row for row in pending if offer_evidence(row).get("status") != "verified"]
+        if not pending:
+            return
+        page = listing.create_browser_graphql_page()
+        listing.initialize_browser_graphql_session(page)
+        for start in range(0, len(pending), 20):
+            batch = pending[start:start + 20]
+            # The original listing errors are no longer available here. Fetch
+            # fresh SKU data instead of reusing a possibly partial raw product.
+            lookup = [{"sku_id": row["sku_id"]} for row in batch]
+            collect_graphql_offers(lookup, payload, page, timeout=listing.BROWSER_GRAPHQL_JS_TIMEOUT)
+            for target, result in zip(batch, lookup):
+                for field in ("offer", "offer_count", EVIDENCE_FIELD):
+                    target[field] = result[field]
+    except Exception as exc:
+        # Failure to open the offer session must not drop a selected item.
+        print(f"[offer] selected-SKU lookup incomplete: {exc}", flush=True)
+    finally:
+        if page is not None:
+            listing.close_browser_graphql_page(page)
+
+
 def main():
     from .step00_collection_recovery import assert_ready, read_json
     from .step01_listing_recovery import listing_exhausted
@@ -709,6 +757,7 @@ def main():
     )
     if FINAL_ROW_LIMIT > 0:
         final_rows = final_rows[:FINAL_ROW_LIMIT]
+    complete_selected_offers(final_rows)
     write_csv(OUTPUT_CSV, final_rows)
     listing_rows = product_list_rows(final_rows, bsr_page_map(bsr_rows))
     write_csv(PRODUCT_LIST_CSV, listing_rows, product_list_fields())
