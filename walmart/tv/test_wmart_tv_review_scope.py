@@ -1446,6 +1446,9 @@ class DetailSaveGuardTests(unittest.TestCase):
 
 
 class IntegratedRunTests(unittest.TestCase):
+    def setUp(self):
+        self.enterContext(patch('walmart.tv.walmart_tv_telegram.send', return_value='mock'))
+
     def test_running_batch_is_not_reported_as_completed_by_second_launch(self):
         with TemporaryDirectory() as folder:
             path = Path(folder) / 'samsung-dx-sea-walmart-tv.lock'
