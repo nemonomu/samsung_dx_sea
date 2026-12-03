@@ -11,9 +11,13 @@ class PdpBodyPriceTests(unittest.TestCase):
         asin = 'B0FV57TPWT'
         url = f'https://www.amazon.com/dp/{asin}'
         crawler = Mock(xpaths={})
+        crawler.capture_base_dir = 'test-captures'
+        crawler.batch_id = 'test'
         crawler.page.url = url
         crawler.page.html = '<main><input id="ASIN" name="ASIN" value="B0FV57TPWT"></main>'
         def run_js(script, *args):
+            if 'document.querySelectorAll(\'button\')' in script:
+                return 0
             if 'outerHTML' in script:
                 return crawler.page.html
             if isinstance(body_prices, Exception):

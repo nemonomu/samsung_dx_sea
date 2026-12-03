@@ -440,10 +440,17 @@ class AmazonBaseCrawler(BaseCrawler):
         time.sleep(random.uniform(8, 12))
         return True
 
-    def recover_amazon_pages(self, max_cycles=3):
+    def recover_amazon_pages(self, max_cycles=3, continue_handler=None):
         """Recover Amazon interstitial pages in a fixed order."""
         for cycle in range(1, max_cycles + 1):
             handled = False
+
+            if continue_handler is not None:
+                result = continue_handler()
+                if result is False:
+                    return False
+                if result is True:
+                    handled = True
 
             if self.is_throttled():
                 print(f"[WARNING] Amazon recovery cycle {cycle}: throttling")
@@ -457,8 +464,15 @@ class AmazonBaseCrawler(BaseCrawler):
                     return False
                 handled = True
 
-            if self.handle_continue_shopping():
-                handled = True
+            if continue_handler is None:
+                if self.handle_continue_shopping():
+                    handled = True
+            else:
+                result = continue_handler()
+                if result is False:
+                    return False
+                if result is True:
+                    handled = True
 
             if not handled:
                 return True

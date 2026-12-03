@@ -45,6 +45,7 @@ from common.setup import setup_environment
 setup_environment(__file__)
 
 from amazon.savings import build_amazon_extracted_data, extract_page_savings
+from amazon.tv.continue_shopping import handle_product_interstitial, _failure as record_continue_failure
 
 from common.amazon_base import AmazonBaseCrawler
 from amazon.tv.amazon_login import (
@@ -1103,6 +1104,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
     def crawl_detail(self, product):
         """상세 페이지 크롤링: 페이지 로드 → 가격/상태 추출 → TV 스펙 추출 → 리뷰 추출"""
         product['savings'] = None  # Never retain a previous run's savings badge.
+        interstitial = None
         try:
             # ============================================================================================================
             # 상세페이지 진입 및 추출 준비
@@ -1119,7 +1121,19 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             self.page.get(product_url)
             time.sleep(random.uniform(1.5, 2.5))
 
-            if not self.recover_amazon_pages():
+            handled_continue = []
+            def check_continue():
+                result = handle_product_interstitial(
+                    self.page, product_url,
+                    os.path.join(self.capture_base_dir, self.batch_id or 'unknown'),
+                )
+                if result is True:
+                    handled_continue.append(True)
+                return result
+
+            recovered = self.recover_amazon_pages(continue_handler=check_continue)
+            interstitial = bool(handled_continue)
+            if not recovered:
                 print(f"  [WARNING] Amazon 페이지 복구 실패 - 제품 스킵")
                 raise Exception("Amazon recovery unresolved")
             self.resolve_loaded_product_url_for_tv(product, product_url, previous_url)
@@ -1366,9 +1380,16 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             print(f"  ├─ summarized_review_content: {'있음' if summarized_review_content else '-'}")
             print(f"  └─ detailed_review_content: {extracted_count}개{' (로그인 게이트)' if review_gated else ''}")
 
+            if interstitial:
+                print(f'[CONTINUE SHOPPING] detail extraction completed: item={item}', flush=True)
             return combined_data
 
         except Exception as e:
+            if interstitial:
+                record_continue_failure(
+                    self.page, os.path.join(self.capture_base_dir, self.batch_id or 'unknown'),
+                    f'detail extraction failed: {type(e).__name__}: {e}',
+                )
             error_msg = str(e).lower()
             print(f"[ERROR] Detail crawl failed: {e}")
             
