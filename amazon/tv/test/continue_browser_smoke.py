@@ -1,6 +1,9 @@
 """Local HTTP fixture using the real DrissionPage browser and detail method; no DB."""
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from pathlib import Path
 from threading import Thread
+from time import perf_counter
 from unittest.mock import Mock
 from urllib.parse import urlsplit
 import tempfile
@@ -18,6 +21,15 @@ class Handler(BaseHTTPRequestHandler):
     def do_GET(self):
         if self.path == '/security':
             body = '<p>Press and hold</p><button>Continue shopping</button>'
+        elif self.path == '/checkpoint':
+            body = """<form action="/checkpoint/validate" method="post">
+                <input type="hidden" name="token" value="fixture">
+                <label><input type="checkbox" onchange="document.querySelector('button').disabled = !this.checked">
+                    I am human</label>
+                <button disabled>Continue shopping</button>
+                </form>"""
+        elif self.path == '/checkbox-only':
+            body = '<input type="checkbox" aria-label="I\'m human">'
         elif self.path == '/interstitial':
             body = '<button onclick="location.href=\'/dp/B012345678\'">Continue <span>shopping</span></button>'
         else:
@@ -73,10 +85,12 @@ try:
     crawler.extract_final_sku_price.side_effect = lambda tree: AmazonBaseCrawler.extract_final_sku_price(crawler, tree)
     with tempfile.TemporaryDirectory() as folder:
         crawler.capture_base_dir = folder
+        tab_id = page.tab_id
+        started = perf_counter()
         result = amazon_tv_dt.AmazonTVDetailCrawler.crawl_detail(crawler, {'item': ASIN, 'product_url': URL})
         assert page.url == URL, page.url
         assert result['final_sku_price'] == '$119.99', result
-        print('LOCAL FIXTURE: browser click, exact PDP and real detail price extraction passed')
+        print(f'LOCAL FIXTURE: browser click, exact PDP and detail price extraction passed in {perf_counter() - started:.2f}s')
         browser.get(page.base + '/interstitial')
         assert handle_product_interstitial(page, 'https://www.amazon.com/dp/B087654321', folder) is False
         browser.get(page.base + '/security')
@@ -85,10 +99,30 @@ try:
             raise AssertionError('security page was not blocked')
         except ContinueShoppingBlocked:
             pass
-        from pathlib import Path
         images = list(Path(folder).glob('*.png'))
         assert len(images) == 2 and all(p.stat().st_size > 100 for p in images)
         print('LOCAL FIXTURE: mismatch and security screenshots passed')
+
+        second_tab = browser.new_tab(url=page.base + '/dp/' + ASIN)
+        second_page = FixturePage(second_tab, page.base)
+        for route in ('/checkpoint', '/checkbox-only'):
+            browser.get(page.base + route)
+            started = perf_counter()
+            with ThreadPoolExecutor(max_workers=1) as executor:
+                parallel = executor.submit(handle_product_interstitial, second_page, URL, folder)
+                try:
+                    handle_product_interstitial(page, URL, folder)
+                    raise AssertionError(f'{route} was not deferred')
+                except ContinueShoppingBlocked:
+                    assert not browser.run_js("return document.querySelector('input[type=checkbox]').checked")
+                    assert urlsplit(browser.url).path == route
+                assert parallel.result(timeout=5) is None
+            print(f'LOCAL FIXTURE: {route} deferred and parallel PDP probe completed in {perf_counter() - started:.2f}s')
+
+        result = amazon_tv_dt.AmazonTVDetailCrawler.crawl_detail(crawler, {'item': ASIN, 'product_url': URL})
+        assert result['final_sku_price'] == '$119.99'
+        assert page.tab_id == tab_id
+        print('LOCAL FIXTURE: next detail collected in the original tab')
 finally:
     browser.quit()
     server.shutdown()

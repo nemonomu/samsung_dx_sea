@@ -34,7 +34,9 @@ def _security_page(source, title):
     return ('robot check' in (title or '').lower() or
             any(s in text for s in ('sorry, we just need to make sure',
                 'press and hold', 'access denied', 'enter the characters you see')) or
-            bool(tree.xpath('//form[contains(translate(@action,"ABCDEFGHIJKLMNOPQRSTUVWXYZ","abcdefghijklmnopqrstuvwxyz"),"validatecaptcha")]')))
+            bool(tree.xpath('//form[contains(@action, "/checkpoint/validate") or '
+                            'contains(translate(@action, "ABCDEFGHIJKLMNOPQRSTUVWXYZ", '
+                            '"abcdefghijklmnopqrstuvwxyz"), "validatecaptcha")]')))
 
 
 def _failure(page, capture_dir, reason):
@@ -54,14 +56,24 @@ def handle_product_interstitial(page, product_url, capture_dir, timeout=15):
     """None: not present; True: clicked and exact PDP verified; False: failed."""
     try:
         marker = uuid.uuid4().hex
-        state = page.run_js('''
+        state = page.run_js(r'''
+            if (document.querySelector('form[action*="/checkpoint/validate"], form[action*="validatecaptcha" i]') ||
+                /robot check|access denied/i.test(document.title)) return -1;
+            const humanLabel = text => /^i(?:['’]m| am)\s+human$/i.test((text || '').trim());
+            const humanCheckbox = [...document.querySelectorAll('input[type=checkbox], [role=checkbox]')].some(e =>
+                (e.getClientRects().length && (humanLabel(e.getAttribute('aria-label')) || humanLabel(e.textContent))) ||
+                [...(e.labels || [])].some(label => label.getClientRects().length && humanLabel(label.textContent))
+            );
+            if (humanCheckbox) return -1;
             const matches = [...document.querySelectorAll('button')].filter(e =>
-                e.textContent.trim().replace(/\\s+/g, ' ') === 'Continue shopping' &&
+                e.textContent.trim().replace(/\s+/g, ' ') === 'Continue shopping' &&
                 e.getClientRects().length && getComputedStyle(e).visibility === 'visible'
             );
             if (matches.length === 1) matches[0].setAttribute('data-continue-recovery', arguments[0]);
             return matches.length;
         ''', marker)
+        if state == -1:
+            raise ContinueShoppingBlocked(f'human verification or access restriction for {_asin(product_url)}')
         if not state:
             return None
         print('[CONTINUE SHOPPING] visible button detected', flush=True)
@@ -84,6 +96,7 @@ def handle_product_interstitial(page, product_url, capture_dir, timeout=15):
         print(f'[CONTINUE SHOPPING] click sent; verifying product {expected}', flush=True)
         deadline = time.monotonic() + timeout
         reason = 'product page did not become ready'
+        context_error = None
         while time.monotonic() < deadline:
             try:
                 source = page.html
@@ -99,7 +112,11 @@ def handle_product_interstitial(page, product_url, capture_dir, timeout=15):
                 if actual == expected and title:
                     print(f'[CONTINUE SHOPPING] product verified: {expected}', flush=True)
                     return True
-            except (BrowserConnectError, ContextLostError, PageDisconnectedError,
+                context_error = None
+            except ContextLostError as exc:
+                # A normal navigation can briefly invalidate the previous DOM.
+                context_error = exc
+            except (BrowserConnectError, PageDisconnectedError,
                     WebDriverException, TimeoutError):
                 raise
             except Exception as exc:
@@ -109,6 +126,8 @@ def handle_product_interstitial(page, product_url, capture_dir, timeout=15):
             raise ContinueShoppingBlocked(reason)
         if reason.startswith('product ID mismatch'):
             raise RuntimeError(reason)
+        if context_error is not None:
+            raise context_error
         raise ContinueShoppingRetry(reason)
     except Exception as exc:
         _failure(page, capture_dir, str(exc))
