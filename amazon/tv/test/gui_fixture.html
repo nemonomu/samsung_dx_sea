@@ -1,0 +1,10 @@
+<!doctype html><meta charset="utf-8"><title>Local GUI test</title>
+<style>body{font:20px sans-serif;padding:60px}button{font:20px sans-serif;background:#174a9e;color:white;border:4px solid #ffba31;padding:18px 30px;margin:20px}</style>
+<button id="click">Test click</button><button id="hold">Test hold</button>
+<p id="result">ready</p>
+<script>
+let start;
+click.addEventListener('click',()=>result.textContent='clicked');
+hold.addEventListener('pointerdown',()=>{start=performance.now()});
+hold.addEventListener('pointerup',()=>{result.textContent=performance.now()-start>=700?'held':'short'});
+</script>
