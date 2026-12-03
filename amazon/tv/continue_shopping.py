@@ -99,6 +99,9 @@ def handle_product_interstitial(page, product_url, capture_dir, timeout=15):
                 if actual == expected and title:
                     print(f'[CONTINUE SHOPPING] product verified: {expected}', flush=True)
                     return True
+            except (BrowserConnectError, ContextLostError, PageDisconnectedError,
+                    WebDriverException, TimeoutError):
+                raise
             except Exception as exc:
                 reason = f'page read failed: {type(exc).__name__}'
             time.sleep(0.5)

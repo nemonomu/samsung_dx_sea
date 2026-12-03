@@ -102,6 +102,25 @@ class ContinueShoppingTests(unittest.TestCase):
             with self.assertRaises(PageDisconnectedError):
                 handle_product_interstitial(page, URL, folder)
 
+    def test_security_guard_error_after_click_is_not_swallowed(self):
+        class Guarded(Page):
+            @property
+            def html(self):
+                if self.clicked:
+                    raise TimeoutError('restricted')
+                return '<button>Continue shopping</button>'
+
+            @html.setter
+            def html(self, value):
+                pass
+
+            def click(self):
+                self.clicked = True
+
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(TimeoutError):
+                handle_product_interstitial(Guarded(), URL, folder)
+
     def test_restart_does_not_preload_retry_or_next_product(self):
         for error in (ContinueShoppingRetry('click rejected'), RuntimeError('DOM timeout')):
             with self.subTest(error=error):
