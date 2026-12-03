@@ -1,6 +1,7 @@
 import csv
 import atexit
 import html
+import hashlib
 import json
 import os
 import re
@@ -18,6 +19,7 @@ from lxml import html as lxml_html
 from requests import RequestException
 from zenrows import ZenRowsClient
 
+from .column_evidence import capture_binding, capture_titles, publish_titles
 from .step00_browser_session import (
     add_intl_nosplash,
     browser_fetch_graphql,
@@ -4500,6 +4502,8 @@ def fetch_detail(client, target):
             )
         if meta.get("success"):
             break
+    if meta.get("success") and os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+        meta["column_source"] = capture_binding(paths["apollo"], RUN_BATCH_ID, meta.get("finished_at"))
     paths["meta"].write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
     return meta
 
@@ -4891,6 +4895,8 @@ def fetch_detail_sku_batch(client, targets, force_retry=False, max_batch_attempt
                     "error": "" if success else (error or response_error(status_code, text, "detail_graphql_missing_product")),
                 }
             )
+            if meta.get("success") and os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+                meta["column_source"] = capture_binding(paths["apollo"], RUN_BATCH_ID, meta.get("finished_at"))
             annotate_detail_final_compare(meta, sku)
             paths["meta"].write_text(json.dumps(meta, indent=2, ensure_ascii=False), encoding="utf-8")
             metas[sku] = meta
@@ -6663,6 +6669,38 @@ def output_row(target):
     return apply_verified_review_count(row, target, sku)
 
 
+def detail_title_observation(row):
+    sku = str(row.get("sku_id") or "")
+    paths = detail_paths(sku)
+    archive = read_json(paths["meta"])
+    binding = archive.get("column_source") or {}
+    if not archive.get("success") or binding.get("batch_id") != row.get("batch_id"):
+        return None
+    try:
+        payload = paths["apollo"].read_bytes()
+        if hashlib.sha256(payload).hexdigest() != binding.get("sha256"):
+            return None
+        raw = json.loads(payload)
+    except (OSError, ValueError):
+        return None
+    products = []
+    for payload in raw if isinstance(raw, list) else []:
+        if not isinstance(payload, dict) or not isinstance(payload.get("events"), list):
+            continue
+        for event in payload["events"]:
+            data = event_data(event)
+            product = data.get("productBySkuId") if isinstance(data, dict) else None
+            if isinstance(product, dict):
+                products.append(product)
+    observation = capture_titles(products, row, sku, binding.get("observed_at"), lambda title: title)
+    if observation:
+        # A populated title from the review response can be a valid alternative.
+        selected_title = first_path(products_from_detail(sku), ["name", "short"])
+        if not selected_title or selected_title == observation["value"]:
+            return observation
+    return None
+
+
 def build_outputs(targets):
     rows = []
     failures = []
@@ -7264,6 +7302,8 @@ def main():
             flush=True,
         )
     write_csv(FINAL_OUTPUT_CSV, final_rows, fields)
+    if os.getenv("DX_COLUMN_EVIDENCE_DIR") and CATEGORY in {"TV", "REF", "LDY"}:
+        publish_titles(CATEGORY, final_rows, (detail_title_observation(row) for row in product_list_rows))
     product_list_update = update_product_list_from_detail_rows(product_list_rows)
     if product_list_update["fields"]:
         print(

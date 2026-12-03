@@ -18,6 +18,7 @@ import os
 from datetime import datetime
 from pathlib import Path
 
+from .column_evidence import publish_models
 from .step00_erd_schema import erd_field_order, output_page_type, retailer_sku_name_text
 from .step00_config import (
     DEFAULT_LOWES_RUN_ROOT,
@@ -184,6 +185,16 @@ def main():
         w.writeheader()
         w.writerows(out_rows)
     print(f"wrote {OUT_CSV}  rows={len(out_rows)}  columns={len(fieldnames)}")
+    if os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+        observations = []
+        for row in rows:
+            try:
+                observation = json.loads(row.get("_column_model_observation") or "null")
+            except ValueError:
+                observation = None
+            observations.append(observation)
+        publish_models(PRODUCT_TYPE, out_rows, observations)
+
 
     manifest = {
         "run_type": "step09_finalize",

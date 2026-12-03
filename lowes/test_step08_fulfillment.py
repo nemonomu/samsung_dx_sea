@@ -2,11 +2,14 @@ import ast
 import copy
 import importlib.util
 import json
+import os
 import unittest
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
+
+from lowes.column_evidence import capture_model
 
 
 spec = importlib.util.spec_from_file_location('fulfillment', Path(__file__).with_name('step08_fulfillment.py'))
@@ -29,6 +32,8 @@ def parser_functions(category='REF'):
     namespace = {
         'datetime': datetime,
         'json': json,
+        'os': os,
+        'capture_model': capture_model,
         'lowes_product_type': lambda: category,
         'purchased_units_phrase': lambda value: value,
         '_category_fallback_ref_type': lambda value: '',

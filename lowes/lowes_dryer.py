@@ -18,6 +18,7 @@ import sys
 import time
 from urllib.parse import quote, urlsplit
 
+from .column_evidence import capture_model, publish_models
 from .step00_dryer import (
     BASE_URL, BSR_URL, COLUMNS, DEFAULT_TABLE, PRODUCTION_TABLE, TEST_TABLE, Settings, SettingsError, bsr_url, detail_product, detail_url,
     enrich_row, finalize_dryer, listing_page, listing_url, next_offsets,
@@ -639,6 +640,11 @@ def run_collection(api, settings, logger, run_dir, batch_id, crawl_dt, operation
             recovered_requests.extend(recovered)
         actual_kind = source["kind"]
         try:
+            model_observation = None
+            if response.ok and os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+                model_observation = capture_model(
+                    response.payload, item, source.get("product_url"), source.get("model_id")
+                )
             row, audit = enrich_row(source, response.payload if response.ok else None,
                                      reviews.payload if reviews.ok else None)
             provisional = finalize_dryer(row, batch_id, crawl_dt, operations["finalize"])
@@ -689,6 +695,7 @@ def run_collection(api, settings, logger, run_dir, batch_id, crawl_dt, operation
                                    "productdetail_status": response.status, "reviews_status": reviews.status,
                                    "serving_store": response.store, "loading_type": row.get("loading_type"),
                                    "capacity": row.get("capacity")})
+        row["_column_model_observation"] = model_observation
         enriched.append(row)
         completed_count += 1
         for warning in quality[previous_quality_count:]:
@@ -733,6 +740,9 @@ def run_collection(api, settings, logger, run_dir, batch_id, crawl_dt, operation
     write_csv(run_dir / "bsr" / "bsr_rank_map.csv", bsr, OCCURRENCE_COLUMNS)
     write_csv(run_dir / "output" / "final_targets.csv", final_targets, OCCURRENCE_COLUMNS)
     write_csv(run_dir / "output" / "final_output.csv", final_rows, COLUMNS)
+    publish_models("DRYER", final_rows, (
+        by_id[row["item"]].get("_column_model_observation") for row in final_rows
+    ))
     write_csv(run_dir / "audit" / "spec_audit.csv", spec_audit, AUDIT_COLUMNS)
     write_json(run_dir / "audit" / "failures.json", failures)
     write_json(run_dir / "audit" / "quality_warnings.json", quality)

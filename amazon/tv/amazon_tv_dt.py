@@ -53,6 +53,7 @@ from amazon.tv.continue_shopping import (
 from amazon.tv.scrapling_backup import recover_detail as scrapling_recover_detail, security_failure
 
 from common.amazon_base import AmazonBaseCrawler
+from common.tv_rating_evidence import TVRatingEvidence, amazon_observation
 from amazon.tv.amazon_login import (
     ensure_amazon_login_dp,
     is_amazon_login_verified_dp,
@@ -249,6 +250,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
         self.page_type = 'detail'
         self.batch_id = batch_id
         self.test_mode = test_mode
+        self._column_ratings = TVRatingEvidence()
         self.require_amazon_login = require_amazon_login
         self.item_mst_table = 'tv_item_mst'  # is_product_excluded 조회 테이블
         self.page = None  # DrissionPage 객체
@@ -666,6 +668,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             return False
 
         finally:
+            self._column_ratings.publish(self.account_name, self.batch_id)
             if self.page:
                 try:
                     self.page.quit()
@@ -1321,6 +1324,10 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             page_text = tree.text_content().lower() if tree is not None else ''
             is_no_reviews = any(keyword in page_text for keyword in no_review_keywords)
 
+            column_rating = None
+            if os.getenv("DX_COLUMN_EVIDENCE_DIR") and not product.get("redirect") and not is_no_reviews:
+                column_rating = amazon_observation(tree, item, product_url, self.page.url)
+
             star_rating = self.extract_star_rating(tree, 'star_rating')
             count_of_star_ratings = self.extract_count_of_star_rating(tree, 'count_of_star_ratings')
 
@@ -1364,6 +1371,9 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 'summarized_review_content': summarized_review_content,
                 'detailed_review_content': detailed_review_content,
             })
+
+            if column_rating:
+                combined_data["_column_rating_observation"] = column_rating
 
             # 마스터 vs 이번 상세 크롤링 결과 비교 — 다르면 누적 (run() 끝에 일괄 출력)
             has_sku_diff = mst_sku and page_sku and mst_sku != page_sku
@@ -1571,6 +1581,8 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             cursor.execute(insert_query, values)
             self.db_conn.commit()
             cursor.close()
+            if not self.test_mode and product.get("_column_rating_observation"):
+                self._column_ratings.record(product, now)
             return True
 
         except Exception as e:

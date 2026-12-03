@@ -46,6 +46,7 @@ from common.setup import setup_environment
 setup_environment(__file__)
 
 from common.walmart_base import WalmartBaseCrawler
+from common.tv_rating_evidence import TVRatingEvidence, walmart_observation
 from walmart.tv.wmart_tv_next_data import (
     SKU_POPULARITY_BADGE_VALUES,
     WalmartNextDataClient,
@@ -274,6 +275,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
         self.page_type = 'detail'
         self.batch_id = batch_id
         self.test_mode = test_mode
+        self._column_ratings = TVRatingEvidence()
 
         self.next_data_client = WalmartNextDataClient()
         self.detail_next_data_workers = self._env_int('WALMART_TV_DETAIL_WORKERS', 4)
@@ -629,6 +631,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             return False
 
         finally:
+            self._column_ratings.publish(self.account_name, self.batch_id)
             self._close_browser_renderer()
             if self.db_conn:
                 self.db_conn.close()
@@ -1519,6 +1522,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             return False
         saved = self.save_to_retail_com(combined_data)
         if saved:
+            if not self.test_mode and combined_data.get("_column_rating_observation"):
+                self._column_ratings.record(combined_data, combined_data["_save_crawl_datetime"])
             self._last_file_cleanup_ok = complete_save(self, combined_data, kind)
             if review_mismatch:
                 self.detail_report.setdefault('review_mismatches', []).append(review_mismatch)
@@ -1870,6 +1875,11 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             detail_query = next_data.get('query')
             detail_data = get_initial_data(next_data)
             detail_product = detail_data.get('product') or {}
+            column_rating = None
+            if os.getenv("DX_COLUMN_EVIDENCE_DIR") and not product_scope_query_params(product_url):
+                final_url = (result.get("meta") or {}).get("final_url")
+                if not product_scope_query_params(final_url):
+                    column_rating = walmart_observation(detail_product, product_url, final_url)
             detail_reviews = detail_data.get('reviews')
             requested_scope = product_scope_query_params(product_url)
             verified_inline = (
@@ -1932,6 +1942,9 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                 '_detail_location_zip': (result.get('meta') or {}).get('location_zip'),
                 '_detail_location_verified': (result.get('meta') or {}).get('location_verified'),
             })
+
+            if column_rating:
+                combined_data["_column_rating_observation"] = column_rating
 
             pdp_review_total = normalize_int(parsed.get('count_of_reviews'))
             collected_review_count = self._formatted_review_count(

@@ -11,8 +11,9 @@ from decimal import Decimal
 from pathlib import Path
 
 from .step00_collection_recovery import MAX_ITEM_ATTEMPTS
+from .column_evidence import capture_titles, publish_titles
 from .step00_dryer import (FIELDS, TABLE, make_listing_row, make_row, merge_targets,
-                          ordered_listing_rows, primary_url, product_selection, public_product)
+                          ordered_listing_rows, primary_url, product_selection, public_product, text)
 from .step00_dryer_log import error_diagnostic, event, graphql_diagnostic, graphql_response_diagnostic, phase, run_logging, safe_legacy_output, trace_browser_calls, request_diagnostic
 
 COLLECTOR_VERSION = 6
@@ -333,6 +334,9 @@ def collect_details(runtime, run_dir, targets, batch_id, batch_size, detail_stat
         timestamp = datetime.fromisoformat(capture["captured_at"])
         row, evidence = make_row(target, capture["product"], helpers, batch_id, timestamp)
         if save_capture:
+            if os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+                capture["column_batch_id"] = batch_id
+                capture["column_observed_at"] = timestamp.astimezone().isoformat()
             write_json(run_dir / "products" / f"{sku_id}.json", capture)
         reusable[sku_id] = capture
         successes[sku_id] = (row, evidence)
@@ -637,6 +641,16 @@ def run(args, run_dir, logger):
             writer = csv.DictWriter(stream, fieldnames=FIELDS)
             writer.writeheader()
             writer.writerows(output)
+        if ready and os.getenv("DX_COLUMN_EVIDENCE_DIR"):
+            observations = []
+            for row, proof in zip(output, evidence, strict=True):
+                capture = detail_state["captures"].get(proof["sku_id"], {})
+                observation = None
+                if proof.get("detail_status") != "failed" and capture.get("column_batch_id") == batch_id:
+                    observation = capture_titles([capture["product"]], row, proof["sku_id"],
+                                                 capture.get("column_observed_at"), text)
+                observations.append(observation)
+            publish_titles("DRYER", output, observations)
         write_json(output_dir / "attribute_evidence.json", evidence)
         write_json(output_dir / "failures.json", failures)
         manifest.update(collected_count=collected_count, output_count=len(output), fallback_count=fallback_count,

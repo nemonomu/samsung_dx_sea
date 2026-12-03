@@ -24,6 +24,7 @@ from pathlib import Path
 
 import undetected_chromedriver as uc
 
+from .column_evidence import capture_model
 from .step00_config import DEFAULT_LOWES_RUN_ROOT, load_env, redact_sensitive, lowes_product_type
 from .step00_erd_schema import retailer_sku_name_text
 from .step00_uc import launch_chrome
@@ -906,6 +907,12 @@ def build_row(src, sku, responses, serving_store=None):
                   'ldy_capacity', 'ldy_loading_type')
         row.update(dict.fromkeys(fields, ''))
     elif has_body(responses.get('productdetail')):
+        if os.getenv('DX_COLUMN_EVIDENCE_DIR') and not response_problem('productdetail', responses['productdetail'], sku):
+            model_observation = capture_model(
+                json.loads(responses['productdetail']['body']), sku, src.get('product_url')
+            )
+            if model_observation:
+                row['_column_model_observation'] = json.dumps(model_observation)
         evidence = json.loads((responses.get('fulfillment_display') or {}).get('body') or '{}')
         row.update(parse_productdetail(sku, responses['productdetail']['body'], evidence.get('flags')))
         if evidence:
