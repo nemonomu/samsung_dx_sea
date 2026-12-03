@@ -2,9 +2,11 @@ import tempfile
 import unittest
 from pathlib import Path
 from unittest.mock import Mock
+from DrissionPage.errors import PageDisconnectedError
 
-from amazon.tv.continue_shopping import handle_product_interstitial
+from amazon.tv.continue_shopping import ContinueShoppingBlocked, ContinueShoppingRetry, handle_product_interstitial
 from common.amazon_base import AmazonBaseCrawler
+from amazon.tv.amazon_tv_dt import AmazonTVDetailCrawler
 
 
 URL = 'https://www.amazon.com/dp/B012345678'
@@ -18,7 +20,7 @@ class Page:
         self.after_url, self.after_html = after_url, after_html
         self.clicked = False
 
-    def run_js(self, script):
+    def run_js(self, script, *args):
         return 0 if self.clicked else 1
 
     def ele(self, selector, timeout=0):
@@ -48,7 +50,8 @@ class ContinueShoppingTests(unittest.TestCase):
     def test_security_screen_is_not_clicked(self):
         page = Page(security=True)
         with tempfile.TemporaryDirectory() as folder:
-            self.assertFalse(handle_product_interstitial(page, URL, folder))
+            with self.assertRaises(ContinueShoppingBlocked):
+                handle_product_interstitial(page, URL, folder)
             self.assertFalse(page.clicked)
             self.assertEqual(len(list(Path(folder).glob('*.png'))), 1)
 
@@ -66,6 +69,94 @@ class ContinueShoppingTests(unittest.TestCase):
         check = Mock(side_effect=[None, True, None, None])
         self.assertTrue(AmazonBaseCrawler.recover_amazon_pages(crawler, continue_handler=check))
         self.assertEqual(check.call_count, 4)
+
+    def test_rejected_click_uses_product_retry_and_saves_screenshot(self):
+        page = Page()
+        page.click = Mock(return_value=False)
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ContinueShoppingRetry):
+                handle_product_interstitial(page, URL, folder)
+            self.assertEqual(len(list(Path(folder).glob('*.png'))), 1)
+
+    def test_click_exception_uses_product_retry(self):
+        page = Page()
+        page.click = Mock(side_effect=RuntimeError('disconnected'))
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ContinueShoppingRetry):
+                handle_product_interstitial(page, URL, folder)
+            self.assertEqual(len(list(Path(folder).glob('*.png'))), 1)
+
+    def test_repeated_interstitial_goes_to_existing_retry(self):
+        page = Page(after_url='https://www.amazon.com/interstitial',
+                    after_html='<button>Continue shopping</button>')
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(ContinueShoppingRetry):
+                handle_product_interstitial(page, URL, folder, timeout=0)
+            self.assertTrue(page.clicked)
+            self.assertEqual(len(list(Path(folder).glob('*.png'))), 1)
+
+    def test_disconnected_browser_is_not_mistaken_for_no_interstitial(self):
+        page = Page()
+        page.run_js = Mock(side_effect=PageDisconnectedError())
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaises(PageDisconnectedError):
+                handle_product_interstitial(page, URL, folder)
+
+    def test_restart_does_not_preload_retry_or_next_product(self):
+        for error in (ContinueShoppingRetry('click rejected'), RuntimeError('DOM timeout')):
+            with self.subTest(error=error):
+                crawler = Mock()
+                crawler.initialize.return_value = True
+                crawler.load_product_list.return_value = [
+                    {'product_url': URL}, {'product_url': 'https://www.amazon.com/dp/B087654321'},
+                ]
+                crawler.crawl_detail.side_effect = [error, {'final_sku_price': '$10'}, {'final_sku_price': '$20'}]
+                crawler.restart_browser.return_value = True
+                crawler.save_to_retail_com.return_value = True
+                crawler.detail_report = {'detail_records': 0, 'saved_records': 0,
+                    'listing_only_records': 0, 'run_errors': []}
+                crawler.test_mode = True
+                crawler.batch_id = 'test'
+                with unittest.mock.patch('amazon.tv.amazon_tv_dt.time.sleep'):
+                    self.assertTrue(AmazonTVDetailCrawler.run(crawler))
+                crawler.restart_browser.assert_called_once_with()
+                self.assertEqual(crawler.crawl_detail.call_count,
+                    3 if isinstance(error, ContinueShoppingRetry) else 2)
+
+    def test_retry_listing_only_result_does_not_end_retry_early(self):
+        product = {'product_url': URL}
+        crawler = Mock()
+        crawler.initialize.return_value = True
+        crawler.load_product_list.return_value = [product]
+        crawler.crawl_detail.side_effect = [ContinueShoppingRetry('click rejected'), product, {'final_sku_price': '$10'}]
+        crawler.restart_browser.return_value = True
+        crawler.save_to_retail_com.return_value = True
+        crawler.detail_report = {'detail_records': 0, 'saved_records': 0,
+            'listing_only_records': 0, 'run_errors': []}
+        crawler.test_mode = True
+        crawler.batch_id = 'test'
+        with unittest.mock.patch('amazon.tv.amazon_tv_dt.time.sleep'):
+            self.assertTrue(AmazonTVDetailCrawler.run(crawler))
+        self.assertEqual(crawler.crawl_detail.call_count, 3)
+        crawler.save_to_retail_com.assert_called_once_with({'final_sku_price': '$10'})
+
+    def test_security_screen_during_retry_is_not_retried_again(self):
+        product = {'product_url': URL}
+        crawler = Mock()
+        crawler.initialize.return_value = True
+        crawler.load_product_list.return_value = [product]
+        crawler.crawl_detail.side_effect = [ContinueShoppingRetry('click rejected'), ContinueShoppingBlocked('security screen')]
+        crawler.restart_browser.return_value = True
+        crawler.save_to_retail_com.return_value = True
+        crawler.detail_report = {'detail_records': 0, 'saved_records': 0,
+            'listing_only_records': 0, 'run_errors': []}
+        crawler.test_mode = True
+        crawler.batch_id = 'test'
+        with unittest.mock.patch('amazon.tv.amazon_tv_dt.time.sleep'):
+            self.assertTrue(AmazonTVDetailCrawler.run(crawler))
+        crawler.restart_browser.assert_called_once_with()
+        self.assertEqual(crawler.crawl_detail.call_count, 2)
+        self.assertEqual(crawler.detail_report['listing_only_records'], 1)
 
 
 if __name__ == '__main__':

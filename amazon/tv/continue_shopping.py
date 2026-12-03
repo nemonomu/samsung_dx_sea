@@ -6,6 +6,16 @@ import uuid
 from urllib.parse import urlsplit
 
 from lxml import html
+from DrissionPage.errors import BrowserConnectError, ContextLostError, PageDisconnectedError
+from selenium.common.exceptions import WebDriverException
+
+
+class ContinueShoppingRetry(RuntimeError):
+    """The ordinary interstitial failed and the existing product retry may run."""
+
+
+class ContinueShoppingBlocked(RuntimeError):
+    """The screen requires a security check and must not be operated."""
 
 
 def _asin(url):
@@ -43,27 +53,34 @@ def _failure(page, capture_dir, reason):
 def handle_product_interstitial(page, product_url, capture_dir, timeout=15):
     """None: not present; True: clicked and exact PDP verified; False: failed."""
     try:
+        marker = uuid.uuid4().hex
         state = page.run_js('''
-            return [...document.querySelectorAll('button')].filter(e =>
+            const matches = [...document.querySelectorAll('button')].filter(e =>
                 e.textContent.trim().replace(/\\s+/g, ' ') === 'Continue shopping' &&
                 e.getClientRects().length && getComputedStyle(e).visibility === 'visible'
-            ).length;
-        ''')
+            );
+            if (matches.length === 1) matches[0].setAttribute('data-continue-recovery', arguments[0]);
+            return matches.length;
+        ''', marker)
         if not state:
             return None
         print('[CONTINUE SHOPPING] visible button detected', flush=True)
         if state != 1:
             raise RuntimeError('multiple visible matching buttons')
         if _security_page(page.html, page.title):
-            raise RuntimeError('security verification or access restriction detected; no click')
+            raise ContinueShoppingBlocked('security verification or access restriction detected; no click')
         expected = _asin(product_url)
         if not expected or urlsplit(page.url).hostname not in ('amazon.com', 'www.amazon.com'):
             raise RuntimeError('unverified Amazon host or expected product ID')
-        button = page.ele("xpath://button[normalize-space(.)='Continue shopping']", timeout=2)
+        button = page.ele(f'css:button[data-continue-recovery="{marker}"]', timeout=2)
         if not button:
             raise RuntimeError('visible button could not be located')
-        if button.click() is False:
-            raise RuntimeError('button click was rejected')
+        try:
+            clicked = button.click()
+        except Exception as exc:
+            raise ContinueShoppingRetry(f'button click failed: {type(exc).__name__}: {exc}') from exc
+        if clicked is False:
+            raise ContinueShoppingRetry('button click was rejected')
         print(f'[CONTINUE SHOPPING] click sent; verifying product {expected}', flush=True)
         deadline = time.monotonic() + timeout
         reason = 'product page did not become ready'
@@ -85,7 +102,14 @@ def handle_product_interstitial(page, product_url, capture_dir, timeout=15):
             except Exception as exc:
                 reason = f'page read failed: {type(exc).__name__}'
             time.sleep(0.5)
-        raise RuntimeError(reason)
+        if reason.startswith('security verification'):
+            raise ContinueShoppingBlocked(reason)
+        if reason.startswith('product ID mismatch'):
+            raise RuntimeError(reason)
+        raise ContinueShoppingRetry(reason)
     except Exception as exc:
         _failure(page, capture_dir, str(exc))
+        if isinstance(exc, (ContinueShoppingRetry, ContinueShoppingBlocked, BrowserConnectError,
+                            ContextLostError, PageDisconnectedError, WebDriverException, TimeoutError)):
+            raise
         return False

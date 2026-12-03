@@ -31,6 +31,7 @@ import re
 from datetime import datetime
 from lxml import html
 from DrissionPage.errors import BrowserConnectError, ContextLostError, PageDisconnectedError
+from selenium.common.exceptions import WebDriverException
 
 # 공통 환경 설정 (작업 디렉토리, 한글 출력, 경로 설정)
 _project_root = os.path.abspath(os.path.dirname(__file__))
@@ -45,7 +46,10 @@ from common.setup import setup_environment
 setup_environment(__file__)
 
 from amazon.savings import build_amazon_extracted_data, extract_page_savings
-from amazon.tv.continue_shopping import handle_product_interstitial, _failure as record_continue_failure
+from amazon.tv.continue_shopping import (
+    ContinueShoppingBlocked, ContinueShoppingRetry, handle_product_interstitial,
+    _failure as record_continue_failure,
+)
 
 from common.amazon_base import AmazonBaseCrawler
 from amazon.tv.amazon_login import (
@@ -548,15 +552,13 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                     })
 
                     if "dom timeout" in error_msg:
-                        next_product = product_list[i] if i < len(product_list) else None
-                        next_url = next_product.get('product_url') if next_product else None
-                        print(f"[INFO] DOM 타임아웃 - 다음 상품 URL로 브라우저 재시작 후 현재 상품 스킵")
+                        print(f"[INFO] DOM 타임아웃 - 브라우저 재시작 후 현재 상품 스킵")
                         product['redirect'] = None
                         if self.save_to_retail_com(product):
                             total_saved += 1
                             self.detail_report['saved_records'] += 1
                             self.detail_report['listing_only_records'] += 1
-                        self.restart_browser(next_url)
+                        self.restart_browser()
                         continue
 
                     if "redirect detected" in error_msg:
@@ -569,7 +571,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                             self.detail_report['listing_only_records'] += 1
                         continue
 
-                    if "amazon recovery unresolved" in error_msg:
+                    if isinstance(e, ContinueShoppingBlocked) or "amazon recovery unresolved" in error_msg:
                         print("[INFO] Amazon 페이지 복구 실패 - product_list 기본 정보만 저장")
                         product['redirect'] = None
                         if self.save_to_retail_com(product):
@@ -580,12 +582,15 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
 
                     retry_success = False
                     for retry_attempt in range(1, 3):
-                        print(f"[INFO] 문제 발생 URL로 브라우저 재시작 후 재시도 ({retry_attempt}/2)")
-                        if not self.restart_browser(product_url):
+                        print(f"[INFO] 브라우저 재시작 후 해당 상품 재시도 ({retry_attempt}/2)")
+                        if not self.restart_browser():
                             continue
 
                         try:
                             combined_data = self.crawl_detail(product)
+                            if not combined_data or (combined_data is product and not combined_data.get('_detail_skip')):
+                                print('[WARNING] 재시도에서 상세 결과를 얻지 못함')
+                                continue
                             if combined_data:
                                 detail_loaded = combined_data is not product
                                 if detail_loaded:
@@ -605,11 +610,16 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                                         self.detail_report['saved_records'] += 1
                                         if not detail_loaded:
                                             self.detail_report['listing_only_records'] += 1
-                            print(f"[SUCCESS] 재시도 성공")
+                            if combined_data.get('_detail_skip'):
+                                print('[INFO] 재시도 후 목록 정보만 저장')
+                            else:
+                                print('[SUCCESS] 재시도 상세 수집 완료')
                             retry_success = True
                             break
                         except Exception as retry_e:
                             print(f"[ERROR] 재시도 실패 ({retry_attempt}/2): {retry_e}")
+                            if isinstance(retry_e, ContinueShoppingBlocked):
+                                break
 
                     if retry_success:
                         continue
@@ -1395,7 +1405,8 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             
             # 타임아웃/리다이렉트/복구 실패는 run()의 전용 분기에서 처리한다.
             if (
-                isinstance(e, (BrowserConnectError, ContextLostError, PageDisconnectedError, TimeoutError))
+                isinstance(e, (BrowserConnectError, ContextLostError, PageDisconnectedError, WebDriverException, TimeoutError,
+                               ContinueShoppingRetry, ContinueShoppingBlocked))
                 or "timeout" in error_msg
                 or "time out" in error_msg
                 or "redirect detected" in error_msg

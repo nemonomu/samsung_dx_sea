@@ -7,7 +7,7 @@ import tempfile
 
 from DrissionPage import ChromiumOptions, ChromiumPage
 from amazon.tv import amazon_tv_dt
-from amazon.tv.continue_shopping import handle_product_interstitial
+from amazon.tv.continue_shopping import ContinueShoppingBlocked, handle_product_interstitial
 from common.amazon_base import AmazonBaseCrawler
 
 ASIN = 'B012345678'
@@ -80,7 +80,11 @@ try:
         browser.get(page.base + '/interstitial')
         assert handle_product_interstitial(page, 'https://www.amazon.com/dp/B087654321', folder) is False
         browser.get(page.base + '/security')
-        assert handle_product_interstitial(page, URL, folder) is False
+        try:
+            handle_product_interstitial(page, URL, folder)
+            raise AssertionError('security page was not blocked')
+        except ContinueShoppingBlocked:
+            pass
         from pathlib import Path
         images = list(Path(folder).glob('*.png'))
         assert len(images) == 2 and all(p.stat().st_size > 100 for p in images)
