@@ -33,6 +33,7 @@ venv/
 ENV/
 env/
 .venv
+/amazon/tv/.scrapling-venv/
 
 # IDE
 .vscode/

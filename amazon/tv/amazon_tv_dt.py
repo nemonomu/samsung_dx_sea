@@ -50,6 +50,7 @@ from amazon.tv.continue_shopping import (
     ContinueShoppingBlocked, ContinueShoppingRetry, handle_product_interstitial,
     _failure as record_continue_failure,
 )
+from amazon.tv.scrapling_backup import recover_detail as scrapling_recover_detail, security_failure
 
 from common.amazon_base import AmazonBaseCrawler
 from amazon.tv.amazon_login import (
@@ -581,6 +582,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                         continue
 
                     retry_success = False
+                    backup_forbidden = security_failure(e)
                     for retry_attempt in range(1, 3):
                         print(f"[INFO] 브라우저 재시작 후 해당 상품 재시도 ({retry_attempt}/2)")
                         if not self.restart_browser():
@@ -618,11 +620,27 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                             break
                         except Exception as retry_e:
                             print(f"[ERROR] 재시도 실패 ({retry_attempt}/2): {retry_e}")
-                            if isinstance(retry_e, ContinueShoppingBlocked):
+                            if isinstance(retry_e, ContinueShoppingBlocked) or security_failure(retry_e):
+                                backup_forbidden = True
                                 break
 
                     if retry_success:
                         continue
+
+                    if not backup_forbidden:
+                        backup_data, backup_status = scrapling_recover_detail(self, product)
+                        print(f'[SCRAPLING BACKUP] item={self.extract_item(product_url)} status={backup_status}')
+                        if backup_data:
+                            if self.save_to_retail_com(backup_data):
+                                total_saved += 1
+                                self.detail_report['saved_records'] += 1
+                                self.detail_report['scrapling_partial_records'] = self.detail_report.get('scrapling_partial_records', 0) + 1
+                            else:
+                                self.detail_report['run_errors'].append({
+                                    'stage': 'scrapling_backup_save', 'message': 'save failed or unconfirmed',
+                                    'url': product_url,
+                                })
+                            continue
 
                     # 모든 에러 발생 시 product_list 기본 정보는 저장
                     product['redirect'] = None
