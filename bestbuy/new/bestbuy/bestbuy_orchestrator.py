@@ -31,7 +31,7 @@ CATEGORY_SEARCH_TERMS = {
     "REF": "refrigerator",
     "LDY": "washing machine",
 }
-SCRAPLING_BACKUP_STEPS = {"main_list", "bsr_list", "detail_html", "review20", "availability_backfill"}
+SCRAPLING_BACKUP_STEPS = {"main_list", "bsr_list", "promotion_deals", "trending_deals", "detail_html", "review20", "availability_backfill"}
 
 
 def is_interrupt_exit_code(value):
@@ -733,7 +733,7 @@ def run_step(step, dry_run=False, resume=False):
         from .step00_collection_recovery import assert_ready
         assert_ready(run_root(env))
     try:
-        if step.name in {"main_list", "bsr_list"}:
+        if step.name in {"main_list", "bsr_list"} and not (scrapling_backup_enabled(env) and not is_scrapling_backend(env)):
             from .step01_stage_retry import run_listing_step
             run_listing_step(command, env, run_root(env) / env.get("BESTBUY_MAIN_RUN_ID", "main"),
                              execute=subprocess.run)
@@ -766,6 +766,9 @@ def run_step(step, dry_run=False, resume=False):
                 )
                 if is_interrupt_exit_code(backup_exc.returncode):
                     raise KeyboardInterrupt from None
+                if step.name == "trending_deals":
+                    print(f"[skip] step {step.key} {step.name}: optional listing enrichment failed; continuing pipeline")
+                    return
                 raise
         if step.name == "trending_deals":
             print(f"[skip] step {step.key} {step.name}: optional listing enrichment failed; continuing pipeline")

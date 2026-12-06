@@ -1,5 +1,6 @@
 import io
 import json
+import os
 import subprocess
 import tempfile
 import types
@@ -150,7 +151,8 @@ class ListingStageRetryTests(unittest.TestCase):
 
     def test_orchestrator_routes_only_listing_steps_through_retry(self):
         from bestbuy import bestbuy_orchestrator as orchestrator
-        with patch.object(orchestrator, "run_root", return_value=Path(self.temp.name)), \
+        with patch.dict(os.environ, {"BESTBUY_SCRAPLING_BACKUP": "0"}), \
+             patch.object(orchestrator, "run_root", return_value=Path(self.temp.name)), \
              patch.object(retry, "run_listing_step") as run_listing, \
              patch.object(orchestrator.subprocess, "run") as execute, \
              patch.object(common, "assert_ready"):

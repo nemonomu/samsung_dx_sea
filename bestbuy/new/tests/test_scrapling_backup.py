@@ -59,11 +59,13 @@ for line in sys.stdin:
 
 
 class ScraplingSessionConfigTests(unittest.TestCase):
-    def test_scrapling_backup_enabled_defaults_to_ref_only(self):
-        self.assertTrue(scrapling_session.scrapling_backup_enabled({"BESTBUY_CATEGORY": "REF"}))
-        self.assertFalse(scrapling_session.scrapling_backup_enabled({"BESTBUY_CATEGORY": "TV"}))
-        self.assertFalse(scrapling_session.scrapling_backup_enabled({"BESTBUY_CATEGORY": "HHP"}))
-        self.assertFalse(scrapling_session.scrapling_backup_enabled({"BESTBUY_CATEGORY": "LDY"}))
+    def test_scrapling_backup_enabled_defaults_to_all_categories(self):
+        for category in ("TV", "HHP", "REF", "LDY", "DRYER"):
+            with self.subTest(category=category):
+                self.assertTrue(scrapling_session.scrapling_backup_enabled({"BESTBUY_CATEGORY": category}))
+                self.assertFalse(scrapling_session.scrapling_backup_enabled({"BESTBUY_CATEGORY": category, "BESTBUY_SCRAPLING_BACKUP": "0"}))
+        for value in ("false", "no", "off", "n"):
+            self.assertFalse(scrapling_session.scrapling_backup_enabled({"BESTBUY_SCRAPLING_BACKUP": value}))
 
         self.assertFalse(
             scrapling_session.scrapling_backup_enabled(
@@ -220,21 +222,21 @@ class OrchestratorScraplingFallbackTests(unittest.TestCase):
             env["BESTBUY_SCRAPLING_BACKUP"] = backup
         return env
 
-    def test_ref_listing_exhaustion_falls_back_to_scrapling_once(self):
-        step = orchestrator.step_by_key("main_list")
-        listing_root = self.run_root / "main"
-        listing_root.mkdir(parents=True, exist_ok=True)
-        (listing_root / "collection_status.json").write_text(
-            json.dumps({"status": "incomplete", "reason": "recovery_attempt_limit"}),
-            encoding="utf-8",
-        )
-        with patch.dict(os.environ, self._base_env("REF"), clear=False), patch(
-            "bestbuy.step01_stage_retry.run_listing_step",
-            side_effect=subprocess.CalledProcessError(1, ["python"]),
-        ), patch.object(orchestrator.subprocess, "run") as backup_run:
-            orchestrator.run_step(step)
-        backup_run.assert_called_once()
-        self.assertEqual(backup_run.call_args.kwargs["env"]["BESTBUY_BROWSER_BACKEND"], "scrapling")
+    def test_listing_direct_fallback_and_disabled_stage_retry(self):
+        for name in ("main_list", "bsr_list"):
+            for category in ("TV", "HHP", "REF", "LDY"):
+                with self.subTest(name=name, category=category), patch.dict(os.environ, self._base_env(category, "1")), patch(
+                    "bestbuy.step01_stage_retry.run_listing_step"
+                ) as listing, patch.object(orchestrator.subprocess, "run", side_effect=[subprocess.CalledProcessError(1, ["python"]), None]) as run:
+                    orchestrator.run_step(orchestrator.step_by_key(name))
+                    listing.assert_not_called()
+                    self.assertEqual([call.kwargs["env"]["BESTBUY_BROWSER_BACKEND"] for call in run.call_args_list], ["drissionpage", "scrapling"])
+            with patch.dict(os.environ, self._base_env(backup="0")), patch(
+                "bestbuy.step01_stage_retry.run_listing_step"
+            ) as listing, patch.object(orchestrator.subprocess, "run") as run:
+                orchestrator.run_step(orchestrator.step_by_key(name))
+                listing.assert_called_once()
+                run.assert_not_called()
 
     def test_ref_permanent_graphql_error_does_not_fallback(self):
         step = orchestrator.step_by_key("main_list")
@@ -244,13 +246,12 @@ class OrchestratorScraplingFallbackTests(unittest.TestCase):
             json.dumps({"status": "incomplete", "reason": "permanent_graphql_error"}),
             encoding="utf-8",
         )
-        with patch.dict(os.environ, self._base_env("REF"), clear=False), patch(
-            "bestbuy.step01_stage_retry.run_listing_step",
-            side_effect=subprocess.CalledProcessError(1, ["python"]),
-        ), patch.object(orchestrator.subprocess, "run") as backup_run:
+        with patch.dict(os.environ, self._base_env("REF", "1"), clear=False), patch.object(
+            orchestrator.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["python"])
+        ) as backup_run:
             with self.assertRaises(subprocess.CalledProcessError):
                 orchestrator.run_step(step)
-        backup_run.assert_not_called()
+        backup_run.assert_called_once()
 
     def test_ref_detail_and_availability_fallback_to_scrapling(self):
         for step_key in ("detail_html", "availability_backfill"):
@@ -278,12 +279,37 @@ class OrchestratorScraplingFallbackTests(unittest.TestCase):
                 orchestrator.run_step(orchestrator.step_by_key("detail_html"))
         run_mock.assert_called_once()
 
-        with patch.dict(os.environ, self._base_env("TV"), clear=False), patch.object(
-            orchestrator.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["python"])
-        ) as run_mock:
-            with self.assertRaises(subprocess.CalledProcessError):
-                orchestrator.run_step(orchestrator.step_by_key("detail_html"))
-        run_mock.assert_called_once()
+    def test_one_way_failure_and_optional_trending(self):
+        for category in ("TV", "HHP", "REF", "LDY"):
+            for name in ("main_list", "bsr_list", "detail_html", "review20", "availability_backfill", "trending_deals", "promotion_deals"):
+                if name == "promotion_deals" and category != "TV":
+                    continue
+                with self.subTest(category=category, name=name), patch.dict(os.environ, self._base_env(category, "1")), patch.object(
+                    orchestrator, "target_url", return_value="https://example.test"
+                ), patch.object(orchestrator, "has_target_url", return_value=True), patch.object(
+                    orchestrator.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["python"])
+                ) as run:
+                    if name == "trending_deals":
+                        orchestrator.run_step(orchestrator.step_by_key(name))
+                        self.assertIn("optional listing enrichment failed", self.output.getvalue())
+                    else:
+                        with self.assertRaises(subprocess.CalledProcessError):
+                            orchestrator.run_step(orchestrator.step_by_key(name))
+                    self.assertEqual([call.kwargs["env"]["BESTBUY_BROWSER_BACKEND"] for call in run.call_args_list], ["drissionpage", "scrapling"])
+
+    def test_batch_backup_configuration(self):
+        root = Path(__file__).resolve().parent.parent
+        for name in ("run_bestbuy_fullrun.bat", "run_bestbuy_resume_recovery.bat", "bby_dryer_daily_task.bat"):
+            bat = (root / name).read_text(encoding="utf-8")
+            self.assertIn('if not defined BESTBUY_SCRAPLING_BACKUP set "BESTBUY_SCRAPLING_BACKUP=1"', bat)
+            self.assertIn(":prepare_scrapling", bat)
+            self.assertIn(".scrapling-venv", bat)
+            self.assertIn("scrapling-requirements.lock", bat)
+        dryer = (root / "bby_dryer_daily_task.bat").read_text(encoding="utf-8")
+        for code in ("130", "-1073741510", "3221225786"):
+            self.assertIn(f'if "%DRYER_EXIT%"=="{code}" goto :done', dryer)
+        self.assertIn('if /I "%BESTBUY_BROWSER_BACKEND%"=="scrapling" goto :done', dryer)
+        self.assertEqual(dryer.count("call :run_dryer %*"), 2)
 
         with patch.dict(os.environ, self._base_env("REF", backup="0"), clear=False), patch.object(
             orchestrator.subprocess, "run", side_effect=subprocess.CalledProcessError(1, ["python"])

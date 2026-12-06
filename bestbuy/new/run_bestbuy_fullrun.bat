@@ -55,7 +55,7 @@ set "BESTBUY_FULL_COLLECTION_RECEIPT=1"
 set "PYTHONPATH=%~dp0..\..;%PYTHONPATH%"
 if not defined BESTBUY_DB_LOAD_DRY_RUN set "BESTBUY_DB_LOAD_DRY_RUN=0"
 if not defined BESTBUY_FORCE_STEP_ENV set "BESTBUY_FORCE_STEP_ENV=1"
-if /I "%CATEGORY%"=="REF" if not defined BESTBUY_SCRAPLING_BACKUP set "BESTBUY_SCRAPLING_BACKUP=1"
+if not defined BESTBUY_SCRAPLING_BACKUP set "BESTBUY_SCRAPLING_BACKUP=1"
 if "%BESTBUY_SCRAPLING_BACKUP%"=="1" call :prepare_scrapling
 rem Local disk retention: run folders accumulate ~0.4-0.5 GB each and were filling
 rem the disk (OSError Errno 28). Prune folders older than 3 days at run start;

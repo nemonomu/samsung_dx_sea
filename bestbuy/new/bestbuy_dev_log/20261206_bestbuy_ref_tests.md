@@ -65,3 +65,9 @@
   - `bestbuy/new/tests/test_scrapling_backup.py`
 - **Interpretation and next recommended action**:
   - When a `REF` run fails during `detail_html` after listings succeeded, running `bby_ref_recovery_task.bat` continues from the remaining SKUs without re-collecting `main_list`/`bsr_list`.
+
+## 2026-12-06 all-category Scrapling backup
+
+- Enabled default one-way Scrapling fallback for TV, HHP, REF, LDY and DRYER; listing failures switch without the outer stage-retry wait, and optional trending failures continue after the backup fails. The existing permanent GraphQL error guard remains in place.
+- Full-run, resume and DRYER BATs prepare the same isolated Scrapling 0.5.1 environment. DRYER retries once after a non-interrupt failure; its arguments and collection limits are unchanged.
+- Offline unittest: Scrapling backup 18, listing stage retry 8, DRYER 95 passed. DRYER used a ZenRows import stub because the package is unavailable in the test Python. No live collection or actual BAT execution was verified.

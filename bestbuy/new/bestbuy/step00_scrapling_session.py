@@ -9,7 +9,7 @@ import subprocess
 import sys
 import threading
 
-DEFAULT_SCRAPLING_BACKUP_CATEGORIES = {"REF"}
+DEFAULT_SCRAPLING_BACKUP_CATEGORIES = {"TV", "HHP", "REF", "LDY", "DRYER"}
 RPC_PREFIX = "BESTBUY_SCRAPLING_RPC="
 _TRUE_VALUES = {"1", "true", "yes", "on", "y"}
 _FALSE_VALUES = {"0", "false", "no", "off", "n"}
@@ -41,12 +41,7 @@ def is_scrapling_backend(env=None):
 
 def scrapling_backup_enabled(env=None):
     raw = _env_lookup(env, "BESTBUY_SCRAPLING_BACKUP", "").strip().lower()
-    if raw in _TRUE_VALUES:
-        return True
-    if raw in _FALSE_VALUES:
-        return False
-    category = _env_lookup(env, "BESTBUY_CATEGORY", "").strip().upper()
-    return category in DEFAULT_SCRAPLING_BACKUP_CATEGORIES
+    return raw not in _FALSE_VALUES
 
 
 def resolve_scrapling_python(env=None):
