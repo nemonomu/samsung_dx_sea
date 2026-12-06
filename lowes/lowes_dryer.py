@@ -851,9 +851,18 @@ def main(argv=None):
         manifest["collection"] = summary
         if not args.collect_only and rows:
             stage = "db_load"
-            from .step14_dryer_db_load import load_batch
-            loaded = load_batch(rows, logger=logger, table=settings.target_table,
-                                allow_production=settings.target_table == PRODUCTION_TABLE)
+            from contextlib import nullcontext
+            from .step14_dryer_db_load import connect_db, load_batch
+            receipt = nullcontext()
+            if (os.getenv("LOWES_DRYER_FULL_COLLECTION_RECEIPT") == "1"
+                    and not args.run_root and not args.table
+                    and settings.target_table == PRODUCTION_TABLE and summary["collection_status"] == "complete"
+                    and settings.main_limit == 300 and settings.bsr_limit == 100):
+                from common.tv_collection_receipt import atomic_collection_receipt
+                receipt = atomic_collection_receipt("Lowes", "LDY_DRYER", PRODUCTION_TABLE, rows, connect_db)
+            with receipt:
+                loaded = load_batch(rows, logger=logger, table=settings.target_table,
+                                    allow_production=settings.target_table == PRODUCTION_TABLE)
             manifest.update(db_loaded=True, db=loaded)
             write_json(root / "db_load_summary.json", loaded)
         if not rows:

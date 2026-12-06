@@ -65,6 +65,7 @@ from walmart.tv.wmart_tv_dt import WalmartTVDetailCrawler
 from walmart.tv.wmart_tv_render import WalmartTVBrowserRenderer
 from common.base_crawler import BaseCrawler
 from common.alert_hhp_monitor import format_elapsed_time
+from common.tv_collection_receipt import tv_collection_receipt
 from config import EMAIL_CONFIG
 
 
@@ -348,6 +349,7 @@ class WalmartTVIntegratedCrawler:
             setup_zip=False, retry_once=True, summarize_location=True, capture_similar=True,
         )
         batch_status = 'failed'
+        receipt = tv_collection_receipt('Walmart', self.batch_id, resumed=bool(self.resume_from))
 
         try:
             # 결과: {'stage': {'success': bool, 'duration': float}} 형태로 저장
@@ -533,6 +535,7 @@ class WalmartTVIntegratedCrawler:
 
             return False
         finally:
+            receipt.close(complete=batch_status == 'ok')
             renderer.close()
             renderer.print_location_summary()
             detail = detail_report or {}

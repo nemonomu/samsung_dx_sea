@@ -790,6 +790,29 @@ def write_db_load_manifest(manifest):
     MANIFEST_PATH.write_text(json.dumps(manifest, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
+def full_collection_receipt(table, connect):
+    from contextlib import nullcontext
+    from .step00_collection_recovery import read_json
+
+    if (os.getenv("BESTBUY_FULL_COLLECTION_RECEIPT") != "1" or not os.getenv("DX_DDAY_RECEIPTS_DIR")
+            or DRY_RUN or ROW_UPSERT_ONLY or UPDATE_AVAILABILITY_ONLY or UPDATE_PROMOTION_ONLY
+            or UPDATE_SIMILAR_ONLY or os.getenv("BESTBUY_DETAIL_LIMIT", "0") != "0"
+            or os.getenv("BESTBUY_DETAIL_SKUS") or os.getenv("BESTBUY_AVAILABILITY_BACKFILL_LIMIT", "0") != "0"):
+        return nullcontext()
+    try:
+        if any(read_json(RUN_ROOT / folder / "collection_status.json").get("status") != "complete"
+               for folder in ("main", "bsr", "output")):
+            return nullcontext()
+        rows = read_csv(FINAL_OUTPUT_CSV)
+        if any(row.get("batch_id") != os.getenv("BESTBUY_BATCH_ID") for row in rows):
+            return nullcontext()
+        from common.tv_collection_receipt import atomic_collection_receipt
+        return atomic_collection_receipt("Bestbuy", CATEGORY, table, rows, connect)
+    except (OSError, ValueError, AttributeError, ImportError) as exc:
+        print(f"[MONITORING] Collection receipt unavailable: {type(exc).__name__}")
+        return nullcontext()
+
+
 def main():
     from .step00_collection_recovery import assert_ready
     assert_ready(RUN_ROOT)
@@ -804,7 +827,7 @@ def main():
     if config:
         import psycopg2
 
-        conn = psycopg2.connect(
+        connection_options = dict(
             host=config.get("host"),
             port=int(config.get("port") or 5432),
             user=config.get("user"),
@@ -812,9 +835,10 @@ def main():
             dbname=config.get("database"),
             connect_timeout=10,
         )
+        conn = psycopg2.connect(**connection_options)
     if conn:
         try:
-            with conn:
+            with full_collection_receipt(final_table, lambda: psycopg2.connect(**connection_options)), conn:
                 with conn.cursor() as cur:
                     if UPDATE_AVAILABILITY_ONLY:
                         final_result = update_availability_only(cur, FINAL_OUTPUT_CSV, final_table, DRY_RUN)

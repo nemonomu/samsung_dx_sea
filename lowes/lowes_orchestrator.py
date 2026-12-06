@@ -201,6 +201,7 @@ def main():
         help="Product type for the operational data folder, e.g. REF or LDY.",
     )
     args = parser.parse_args()
+    os.environ["LOWES_FULL_COLLECTION_RECEIPT"] = "1" if args.all and not args.resume and not args.dry_run else "0"
 
     os.environ["LOWES_PRODUCT_TYPE"] = str(args.product_type).strip().upper()
     # Verified production defaults (REF/LDY both pass with these):

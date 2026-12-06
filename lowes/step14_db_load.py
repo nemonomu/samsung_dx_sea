@@ -416,6 +416,37 @@ def sync_ref_item_mst_rows(cur, mst_rows):
     return inserted, updated_cells, insert_columns
 
 
+def full_collection_receipt(rows, connect):
+    from contextlib import nullcontext
+    from .step10_status_check import LATEST_STATUS_JSON
+
+    if (os.getenv("LOWES_FULL_COLLECTION_RECEIPT") != "1" or not os.getenv("DX_DDAY_RECEIPTS_DIR")
+            or TARGET_SCHEMA != "public" or os.getenv("LOWES_MAIN_TARGET_LIMIT", "300") != "300"):
+        return nullcontext()
+    detail_root = Path(os.getenv("LOWES_DETAIL_RUN_ROOT", RUN_ROOT / "detail"))
+    detail_manifest = Path(os.getenv("LOWES_DETAIL_MANIFEST", detail_root / "manifest_uc_xhr.json"))
+    try:
+        main = json.loads((RUN_ROOT / "main" / "manifest.json").read_text(encoding="utf-8"))
+        bsr = json.loads((RUN_ROOT / "bsr" / "manifest.json").read_text(encoding="utf-8"))
+        detail = json.loads(detail_manifest.read_text(encoding="utf-8"))
+        status = json.loads(LATEST_STATUS_JSON.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return nullcontext()
+    if (any(not isinstance(report, dict) for report in (main, bsr, detail, status))
+            or main.get("run_type") != "step01_main_list_uc_api"
+            or main.get("page_numbers") != list(range(1, 15)) or main.get("failed_pages") != 0
+            or bsr.get("run_type") != "step03_bsr_list" or bsr.get("target_unique_rows") != 100
+            or bsr.get("failed_offsets") != []
+            or detail.get("limit") != 0 or detail.get("failure") != 0 or detail.get("warning_sku_count") != 0
+            or detail.get("product_type") != PRODUCT_TYPE
+            or any(detail.get(key) != len(rows) for key in ("targets", "success", "output_rows"))
+            or any(status.get(key) != len(rows) for key in ("final_target_rows", "final_output_rows"))
+            or any(not status.get(key) for key in ("main_rows", "bsr_rows", "bsr_rank_rows"))):
+        return nullcontext()
+    from common.tv_collection_receipt import atomic_collection_receipt
+    return atomic_collection_receipt("Lowes", PRODUCT_TYPE, TARGET_TABLE, rows, connect)
+
+
 def main():
     started_at = now()
     OUTPUT_ROOT.mkdir(parents=True, exist_ok=True)
@@ -464,7 +495,7 @@ def main():
 
     import psycopg2
 
-    conn = psycopg2.connect(
+    connection_options = dict(
         host=config.get("host"),
         port=int(config.get("port") or 5432),
         user=config.get("user"),
@@ -472,7 +503,8 @@ def main():
         dbname=config.get("database"),
         connect_timeout=10,
     )
-    with conn:
+    conn = psycopg2.connect(**connection_options)
+    with full_collection_receipt(mapped_rows, lambda: psycopg2.connect(**connection_options)), conn:
         with conn.cursor() as cur:
             if not table_exists(cur):
                 raise RuntimeError(f"DB table not found: {TARGET_SCHEMA}.{TARGET_TABLE}")

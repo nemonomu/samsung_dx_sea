@@ -13,6 +13,8 @@ set "PYTHONUNBUFFERED=1"
 set "DRYER_PYTHON=python"
 if defined BESTBUY_PYTHON set "DRYER_PYTHON=%BESTBUY_PYTHON%"
 if "%~1"=="" (
+    set "BESTBUY_FULL_COLLECTION_RECEIPT=1"
+    set "PYTHONPATH=%~dp0..\..;%PYTHONPATH%"
     "%DRYER_PYTHON%" -B -m bestbuy.step17_dryer --main-limit 300 --bsr-limit 100
 ) else (
     "%DRYER_PYTHON%" -B -m bestbuy.step17_dryer %*

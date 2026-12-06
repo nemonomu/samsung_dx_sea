@@ -667,7 +667,14 @@ def run(args, run_dir, logger):
                   unattempted_count=manifest["unattempted_count"])
             raise DryerError("incomplete_details_db_load_skipped")
         if not args.no_load:
-            with phase("db_load", table=TABLE, expected_rows=len(output), batch_id=batch_id):
+            from contextlib import nullcontext
+            receipt = nullcontext()
+            if (os.getenv("BESTBUY_FULL_COLLECTION_RECEIPT") == "1" and os.getenv("DX_DDAY_RECEIPTS_DIR")
+                    and not args.resume and not failures and args.main_limit == 300 and args.bsr_limit == 100):
+                from common.tv_collection_receipt import atomic_collection_receipt
+                receipt = atomic_collection_receipt("Bestbuy", "LDY_DRYER", TABLE, output,
+                                                    lambda: connect_db(config, readonly=True))
+            with receipt, phase("db_load", table=TABLE, expected_rows=len(output), batch_id=batch_id):
                 manifest["inserted_count"] = load_table(config, output, batch_id)
             manifest["db_loaded"] = True
             event("db_load_complete", inserted_count=manifest["inserted_count"], batch_id=batch_id)

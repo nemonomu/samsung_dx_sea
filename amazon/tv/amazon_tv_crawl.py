@@ -65,6 +65,7 @@ from amazon.tv.amazon_tv_cart_price import build_cart_price_report_lines
 from common.base_crawler import BaseCrawler
 from common.alert_hhp_monitor import format_elapsed_time
 from common.sea_telegram import send as send_telegram
+from common.tv_collection_receipt import tv_collection_receipt
 from config import EMAIL_CONFIG
 
 # 리뷰 수집률이 이 비율 미만이면 auto recovery 실행 (STEP 4).
@@ -404,6 +405,7 @@ class AmazonTVIntegratedCrawler:
         crawl_results = {'main': None, 'bsr': None, 'detail': None}
         detail_report = None
         review_recovery = None
+        receipt = tv_collection_receipt('Amazon', self.batch_id, resumed=bool(self.resume_from))
 
         try:
             # 결과: {'stage': {'success': bool, 'duration': float}} 형태로 저장
@@ -572,6 +574,9 @@ class AmazonTVIntegratedCrawler:
             # 예외 발생 시에도 로깅 종료
             self.base_crawler.stop_logging()
             return False
+        finally:
+            detail = crawl_results['detail']
+            receipt.close(complete=isinstance(detail, dict) and detail.get('success') is True)
 
 
 def main():
