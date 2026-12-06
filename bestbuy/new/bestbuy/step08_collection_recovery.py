@@ -7,6 +7,7 @@ from datetime import date
 from pathlib import Path
 
 from . import step08_detail_diagnostics as diagnostics
+from .step00_scrapling_session import browser_backend, is_scrapling_backend
 from .step08_detail_transport_recovery import DetailTransportRecovery, RecoverySettings
 
 from .step00_collection_recovery import (
@@ -101,7 +102,8 @@ def store_operation(d, target, stage, payload, item, state):
     ok = state["status"] in SUCCESS_STATES
     metadata = dict(state, sku_id=sku, stage=stage, success=ok,
                     error="" if ok else state["reason"], url=d.target_url(target, sku),
-                    finished_at=utc_now(), transport="browser_graphql", x_request_cost=0)
+                    finished_at=utc_now(), transport="browser_graphql",
+                    browser_backend=browser_backend(), x_request_cost=0)
     body = json.dumps(sanitized(item), ensure_ascii=False)
     # Do not persist a mismatched product into the product parser's cache.
     data = item.get("data") if isinstance(item, dict) else None
@@ -361,7 +363,7 @@ def run(d, targets, output_targets, *, budget_factory=RecoveryBudget):
         if resilient:
             settings = RecoverySettings.from_env()
             transport_recovery = DetailTransportRecovery(d, evidence, budget, states, execute, checkpoint, settings)
-            if reusable:
+            if reusable and not is_scrapling_backend():
                 transport_recovery.restore_mode(previous.get("transport_recovery") or {})
             evidence.emit("transport_recovery_settings", **transport_recovery.report())
             selected_targets = [t for t in output_targets if str(t["sku_id"]) in selected]

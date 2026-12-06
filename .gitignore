@@ -34,6 +34,7 @@ ENV/
 env/
 .venv
 /amazon/tv/.scrapling-venv/
+/bestbuy/new/.scrapling-venv/
 
 # IDE
 .vscode/

@@ -10,6 +10,12 @@ from requests import RequestException
 from zenrows import ZenRowsClient
 
 from .step00_browser_session import add_intl_nosplash, close_browser_page, create_browser_page, env_bool, env_int
+from .step00_scrapling_session import (
+    browser_backend,
+    create_scrapling_browser_page,
+    is_scrapling_backend,
+    scrapling_backup_enabled,
+)
 from .step00_availability_policy import ALL_AVAILABILITY_FIELDS, active_availability_fields, inactive_availability_fields
 from .step00_config import DEFAULT_BESTBUY_RUN_ROOT, KRW_PER_USD, bestbuy_category, rel_path
 from .step00_fulfillment_graphql import (
@@ -334,6 +340,7 @@ def browser_fetch_fulfillment(target_url):
         "headers": {
             "content-type": envelope.get("contentType", ""),
             "transport": "browser_graphql",
+            "browser_backend": browser_backend(),
             "x-request-cost": "0",
         },
         "response_json": response_json,
@@ -538,87 +545,135 @@ def fetch_availability(skus, raw_dir):
                 missing.append(sku)
         return missing
 
-    for index, chunk in enumerate(chunks, 1):
-        chunk_dir = raw_dir / f"chunk_{index:03d}"
-        status = "ERR"
-        cost = 0.0
-        elapsed = 0.0
-        error = ""
-        returned = {}
-        started_at = now()
-        try:
-            result = fetch_chunk(client, chunk, chunk_dir)
-            status = result["status_code"]
-            cost = result["x_request_cost"]
-            elapsed = result["elapsed_seconds"]
-            error = result["error"]
-            returned = result["values"]
-            for sku, values in returned.items():
-                values_by_sku.setdefault(sku, {}).update(values)
-        except RequestException as exc:
-            error = str(exc)
-        except Exception as exc:
-            error = str(exc)
-        record_call(index, chunk, chunk_dir, status, elapsed, cost, error, returned, started_at)
-        value_count = sum(1 for values in returned.values() for field in ACTIVE_AVAILABILITY_FIELDS if values.get(field))
-        print(
-            f"[availability_backfill:chunk] {index}/{len(chunks)} skus={len(chunk)} "
-            f"status={status} returned={len(returned)} values={value_count} cost={cost}",
-            flush=True,
-        )
-        fallback_skus = missing_availability_skus(chunk, returned)
-        if SINGLE_SKU_FALLBACK and len(chunk) > 1 and fallback_skus:
+    def run_pass(target_skus, pass_raw_dir, *, call_prefix="", use_scrapling_backup=False):
+        failed_skus = []
+        pass_chunks = [target_skus[index : index + CHUNK_SIZE] for index in range(0, len(target_skus), CHUNK_SIZE)]
+        for index, chunk in enumerate(pass_chunks, 1):
+            chunk_label = f"{call_prefix}{index}"
+            chunk_dir = pass_raw_dir / f"chunk_{index:03d}"
+            status = "ERR"
+            cost = 0.0
+            elapsed = 0.0
+            error = ""
+            returned = {}
+            started_at = now()
+            try:
+                result = fetch_chunk(client, chunk, chunk_dir)
+                status = result["status_code"]
+                cost = result["x_request_cost"]
+                elapsed = result["elapsed_seconds"]
+                error = result["error"]
+                returned = result["values"]
+                for sku, values in returned.items():
+                    values_by_sku.setdefault(sku, {}).update(values)
+            except RequestException as exc:
+                error = str(exc)
+            except Exception as exc:
+                error = str(exc)
+            record_call(chunk_label, chunk, chunk_dir, status, elapsed, cost, error, returned, started_at)
+            value_count = sum(1 for values in returned.values() for field in ACTIVE_AVAILABILITY_FIELDS if values.get(field))
             print(
-                f"[availability_backfill:fallback] chunk={index} skus={len(fallback_skus)}",
+                f"[availability_backfill:chunk] {chunk_label}/{len(pass_chunks)} skus={len(chunk)} "
+                f"status={status} returned={len(returned)} values={value_count} cost={cost}"
+                + (" backend=scrapling" if use_scrapling_backup else ""),
                 flush=True,
             )
-            for fallback_index, sku in enumerate(fallback_skus, 1):
-                fallback_chunk = [sku]
-                fallback_dir = chunk_dir / "fallback" / f"sku_{safe_part(sku)}"
-                fallback_status = "ERR"
-                fallback_cost = 0.0
-                fallback_elapsed = 0.0
-                fallback_error = ""
-                fallback_returned = {}
-                fallback_started_at = now()
-                try:
-                    result = fetch_chunk(client, fallback_chunk, fallback_dir)
-                    fallback_status = result["status_code"]
-                    fallback_cost = result["x_request_cost"]
-                    fallback_elapsed = result["elapsed_seconds"]
-                    fallback_error = result["error"]
-                    fallback_returned = result["values"]
-                    for returned_sku, values in fallback_returned.items():
-                        values_by_sku.setdefault(returned_sku, {}).update(values)
-                except RequestException as exc:
-                    fallback_error = str(exc)
-                except Exception as exc:
-                    fallback_error = str(exc)
-                call_index = f"{index}.{fallback_index}"
-                record_call(
-                    call_index,
-                    fallback_chunk,
-                    fallback_dir,
-                    fallback_status,
-                    fallback_elapsed,
-                    fallback_cost,
-                    fallback_error,
-                    fallback_returned,
-                    fallback_started_at,
-                    fallback_of=str(index),
-                )
-                fallback_value_count = sum(
-                    1
-                    for values in fallback_returned.values()
-                    for field in ACTIVE_AVAILABILITY_FIELDS
-                    if values.get(field)
-                )
+            chunk_transport_failed = str(status) != "200" or bool(error)
+            fallback_skus = missing_availability_skus(chunk, returned)
+            if SINGLE_SKU_FALLBACK and len(chunk) > 1 and fallback_skus:
                 print(
-                    f"[availability_backfill:fallback_chunk] {call_index} sku={sku} "
-                    f"status={fallback_status} returned={len(fallback_returned)} "
-                    f"values={fallback_value_count} cost={fallback_cost}",
+                    f"[availability_backfill:fallback] chunk={chunk_label} skus={len(fallback_skus)}",
                     flush=True,
                 )
+                for fallback_index, sku in enumerate(fallback_skus, 1):
+                    fallback_chunk = [sku]
+                    fallback_dir = chunk_dir / "fallback" / f"sku_{safe_part(sku)}"
+                    fallback_status = "ERR"
+                    fallback_cost = 0.0
+                    fallback_elapsed = 0.0
+                    fallback_error = ""
+                    fallback_returned = {}
+                    fallback_started_at = now()
+                    try:
+                        result = fetch_chunk(client, fallback_chunk, fallback_dir)
+                        fallback_status = result["status_code"]
+                        fallback_cost = result["x_request_cost"]
+                        fallback_elapsed = result["elapsed_seconds"]
+                        fallback_error = result["error"]
+                        fallback_returned = result["values"]
+                        for returned_sku, values in fallback_returned.items():
+                            values_by_sku.setdefault(returned_sku, {}).update(values)
+                    except RequestException as exc:
+                        fallback_error = str(exc)
+                    except Exception as exc:
+                        fallback_error = str(exc)
+                    call_index = f"{chunk_label}.{fallback_index}"
+                    record_call(
+                        call_index,
+                        fallback_chunk,
+                        fallback_dir,
+                        fallback_status,
+                        fallback_elapsed,
+                        fallback_cost,
+                        fallback_error,
+                        fallback_returned,
+                        fallback_started_at,
+                        fallback_of=str(chunk_label),
+                    )
+                    fallback_value_count = sum(
+                        1
+                        for values in fallback_returned.values()
+                        for field in ACTIVE_AVAILABILITY_FIELDS
+                        if values.get(field)
+                    )
+                    print(
+                        f"[availability_backfill:fallback_chunk] {call_index} sku={sku} "
+                        f"status={fallback_status} returned={len(fallback_returned)} "
+                        f"values={fallback_value_count} cost={fallback_cost}"
+                        + (" backend=scrapling" if use_scrapling_backup else ""),
+                        flush=True,
+                    )
+                    if (str(fallback_status) != "200" or bool(fallback_error)) and sku not in values_by_sku:
+                        failed_skus.append(sku)
+            elif chunk_transport_failed:
+                for sku in chunk:
+                    if sku not in values_by_sku:
+                        failed_skus.append(sku)
+        return list(dict.fromkeys(failed_skus))
+
+    transport_failed_skus = run_pass(skus, raw_dir)
+    if (
+        transport_failed_skus
+        and browser_graphql_enabled()
+        and not is_scrapling_backend()
+        and scrapling_backup_enabled()
+    ):
+        print(
+            f"[availability_backfill:scrapling_backup] retrying transport_failed_skus={len(transport_failed_skus)}",
+            flush=True,
+        )
+        close_availability_browser_page()
+        global BROWSER_PAGE
+        scrapling_page = None
+        try:
+            scrapling_page, _ = create_scrapling_browser_page(
+                run_root=BACKFILL_ROOT,
+                name="availability_scrapling_backup",
+                headless=BROWSER_HEADLESS,
+            )
+            scrapling_page.get(add_intl_nosplash("https://www.bestbuy.com/"))
+            if BROWSER_WAIT_SECONDS:
+                time.sleep(BROWSER_WAIT_SECONDS)
+            BROWSER_PAGE = scrapling_page
+            run_pass(
+                transport_failed_skus,
+                raw_dir / "scrapling_backup",
+                call_prefix="scrapling_",
+                use_scrapling_backup=True,
+            )
+        finally:
+            BROWSER_PAGE = None
+            close_browser_page(scrapling_page)
     return values_by_sku, calls
 
 

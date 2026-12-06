@@ -4,6 +4,8 @@ import time
 from pathlib import Path
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
+from .step00_scrapling_session import create_scrapling_browser_page, is_scrapling_backend
+
 
 def env_bool(name, default="0"):
     return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "y"}
@@ -38,6 +40,15 @@ def create_browser_page(
     profile_name="",
     port_seed="",
 ):
+    if is_scrapling_backend():
+        return create_scrapling_browser_page(
+            run_root=run_root,
+            name=name,
+            headless=headless,
+            local_port=local_port,
+            profile_name=profile_name,
+            port_seed=port_seed,
+        )
     try:
         from DrissionPage import ChromiumOptions, ChromiumPage
     except ImportError as exc:

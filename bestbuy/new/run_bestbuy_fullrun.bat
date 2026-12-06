@@ -51,8 +51,12 @@ if not defined BESTBUY_AVAILABILITY_BACKFILL_LIMIT set "BESTBUY_AVAILABILITY_BAC
 set "BESTBUY_DB_UPDATE_SIMILAR_ONLY=0"
 set "BESTBUY_DB_UPDATE_AVAILABILITY_ONLY=0"
 set "BESTBUY_DB_UPDATE_PROMOTION_ONLY=0"
+set "BESTBUY_FULL_COLLECTION_RECEIPT=1"
+set "PYTHONPATH=%~dp0..\..;%PYTHONPATH%"
 if not defined BESTBUY_DB_LOAD_DRY_RUN set "BESTBUY_DB_LOAD_DRY_RUN=0"
 if not defined BESTBUY_FORCE_STEP_ENV set "BESTBUY_FORCE_STEP_ENV=1"
+if /I "%CATEGORY%"=="REF" if not defined BESTBUY_SCRAPLING_BACKUP set "BESTBUY_SCRAPLING_BACKUP=1"
+if "%BESTBUY_SCRAPLING_BACKUP%"=="1" call :prepare_scrapling
 rem Local disk retention: run folders accumulate ~0.4-0.5 GB each and were filling
 rem the disk (OSError Errno 28). Prune folders older than 3 days at run start;
 rem delete by age regardless of S3 since this pipeline does not run s3_sync.
@@ -190,4 +194,29 @@ exit /b 0
 
 :notify_telegram
 if not "%BESTBUY_DB_LOAD_DRY_RUN%"=="1" python -X utf8 "%~dp0..\..\common\sea_telegram.py" "%~dp0." BestBuy "%CATEGORY%" "%~1" --step "%~2" --batch "%BESTBUY_BATCH_ID%" --log "%LOG_FILE%"
+exit /b 0
+
+:prepare_scrapling
+set "SCRAPLING_MANAGED=0"
+if not defined BESTBUY_SCRAPLING_PYTHON (
+  set "BESTBUY_SCRAPLING_PYTHON=%~dp0.scrapling-venv\Scripts\python.exe"
+  set "SCRAPLING_MANAGED=1"
+)
+if not exist "%BESTBUY_SCRAPLING_PYTHON%" if "%SCRAPLING_MANAGED%"=="1" (
+  echo [SETUP] Preparing isolated BestBuy Scrapling Python environment...
+  python -m venv "%~dp0.scrapling-venv"
+)
+if not exist "%BESTBUY_SCRAPLING_PYTHON%" (
+  echo [WARNING] BestBuy Scrapling Python unavailable; primary crawler will continue. 1>&2
+  exit /b 0
+)
+"%BESTBUY_SCRAPLING_PYTHON%" -I -c "from importlib.metadata import version; from scrapling.fetchers import StealthySession; assert version('scrapling') == '0.5.1'" >nul 2>&1
+if errorlevel 1 if "%SCRAPLING_MANAGED%"=="1" (
+  echo [SETUP] Installing Scrapling 0.5.1 into BestBuy isolated environment...
+  "%BESTBUY_SCRAPLING_PYTHON%" -I -m pip --timeout 15 --retries 1 install -r "%~dp0scrapling-requirements.lock"
+)
+"%BESTBUY_SCRAPLING_PYTHON%" -I -c "from importlib.metadata import version; from scrapling.fetchers import StealthySession; assert version('scrapling') == '0.5.1'" >nul 2>&1
+if errorlevel 1 (
+  echo [WARNING] BestBuy Scrapling unavailable; primary crawler will continue without backup. 1>&2
+)
 exit /b 0

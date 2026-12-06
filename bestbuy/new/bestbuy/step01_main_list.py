@@ -25,6 +25,7 @@ from .step00_config import (
 )
 from .step00_graphql_query import sanitize_product_list_query
 from .step00_browser_diagnostics import BrowserDiagnostics
+from .step00_scrapling_session import browser_backend, create_scrapling_browser_page, is_scrapling_backend
 from .step00_offer_graphql import add_sponsored_offer_fields, collect_graphql_offers, normalize_graphql_offer, uses_graphql_offers
 from .step00_parse_pdp import absolute_bestbuy_url, extract_apollo_payloads, first_nested, nested_get
 from .step00_parse_search import merge_dict, parse_product as parse_search_product
@@ -1722,6 +1723,14 @@ def collect_dom_listing_page(page, client):
 
 
 def create_browser_graphql_page():
+    if is_scrapling_backend():
+        page, _ = create_scrapling_browser_page(
+            run_root=RUN_ROOT,
+            name=f"listing_{RUN_ID}",
+            headless=BROWSER_GRAPHQL_HEADLESS,
+            profile_name="browser_graphql",
+        )
+        return page
     try:
         from DrissionPage import ChromiumOptions, ChromiumPage
     except ImportError as exc:
@@ -1918,6 +1927,7 @@ def browser_graphql_fetch_once(page, payload, browser_page):
         "finished_at": now(),
         "elapsed_seconds": elapsed,
         "transport": "browser_graphql",
+        "browser_backend": browser_backend(),
         "fetch_mode": "browser",
         "listing_request_profile": "browser_graphql",
         "status_code": status_code,

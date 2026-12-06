@@ -15,6 +15,7 @@ from .step00_config import (
     has_target_url,
     target_url,
 )
+from .step00_scrapling_session import is_scrapling_backend, scrapling_backup_enabled
 
 
 PYTHON = sys.executable
@@ -30,6 +31,7 @@ CATEGORY_SEARCH_TERMS = {
     "REF": "refrigerator",
     "LDY": "washing machine",
 }
+SCRAPLING_BACKUP_STEPS = {"main_list", "bsr_list", "detail_html", "review20", "availability_backfill"}
 
 
 def is_interrupt_exit_code(value):
@@ -252,7 +254,6 @@ STEPS = [
             "BESTBUY_DETAIL_SKU_BATCH_REFILL_SINGLE_FALLBACK": "0",
             "BESTBUY_DETAIL_USE_DB_SELECTORS": "0",
             "BESTBUY_DETAIL_WORKERS": "1",
-            "BESTBUY_DETAIL_RETRY_ONLY": "1",
             "BESTBUY_DETAIL_RETRY_SLEEP_SECONDS": "0",
             "ZENROWS_TIMEOUT": "240",
         },
@@ -634,6 +635,18 @@ def truthy_env(name, default="0"):
     return os.getenv(name, default).strip().lower() in {"1", "true", "yes", "y"}
 
 
+def should_fallback_to_scrapling(step_name, env, status_root):
+    if step_name not in SCRAPLING_BACKUP_STEPS:
+        return False
+    if not scrapling_backup_enabled(env) or is_scrapling_backend(env):
+        return False
+    if step_name in {"main_list", "bsr_list"}:
+        status = read_json(Path(status_root) / "collection_status.json")
+        if status.get("reason") == "permanent_graphql_error":
+            return False
+    return True
+
+
 def run_step(step, dry_run=False, resume=False):
     if not step.implemented:
         print(f"[skip] step {step.key} {step.name}: not implemented yet")
@@ -730,6 +743,30 @@ def run_step(step, dry_run=False, resume=False):
         print(f"[fail] step {step.key} {step.name}: exit_code={exc.returncode}")
         if is_interrupt_exit_code(exc.returncode):
             raise KeyboardInterrupt from None
+        status_root = (
+            run_root(env) / env.get("BESTBUY_MAIN_RUN_ID", "main")
+            if step.name in {"main_list", "bsr_list"}
+            else run_root(env) / "output"
+        )
+        if should_fallback_to_scrapling(step.name, env, status_root):
+            print(
+                f"[scrapling_backup] step {step.key} {step.name}: primary attempts failed "
+                f"(exit_code={exc.returncode}); retrying with BESTBUY_BROWSER_BACKEND=scrapling",
+                flush=True,
+            )
+            backup_env = dict(env, BESTBUY_BROWSER_BACKEND="scrapling")
+            try:
+                subprocess.run(command, check=True, env=backup_env)
+                return
+            except subprocess.CalledProcessError as backup_exc:
+                print(
+                    f"[scrapling_backup:fail] step {step.key} {step.name}: "
+                    f"exit_code={backup_exc.returncode}",
+                    flush=True,
+                )
+                if is_interrupt_exit_code(backup_exc.returncode):
+                    raise KeyboardInterrupt from None
+                raise
         if step.name == "trending_deals":
             print(f"[skip] step {step.key} {step.name}: optional listing enrichment failed; continuing pipeline")
             return
