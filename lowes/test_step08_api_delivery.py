@@ -196,6 +196,21 @@ class CapturedDisplayTests(unittest.TestCase):
                 values, reason = display.api_display(node, FLAGS, NOW, RTF)
                 self.assertEqual((values['fastest_delivery'], reason), (expected, expected_reason))
 
+    def test_major_fast_truck_next_day_service_uses_tomorrow_label(self):
+        node = washer()
+        fast = node['location']['itemInventory']['itemAvailList'][-1]
+        fast['LOWES_SPEED_CONVENIENCE_NEXT_DAY'] = {'omniItemId': '5015280839'}
+        now = datetime.fromisoformat('2026-12-08T08:00:00+00:00')
+        for date, expected in (
+            ('2026-12-08T08:00:00-05:00', 'Get it by Tue, Dec 8'),
+            ('2026-12-09T08:00:00-05:00', 'Get it Tomorrow'),
+            ('2026-12-10T08:00:00-05:00', 'Get it by Thu, Dec 10'),
+        ):
+            with self.subTest(date=date):
+                fast['itmConsolidationApptDate'] = date
+                values, reason = display.api_display(node, FLAGS, now, RTF)
+                self.assertEqual((values['fastest_delivery'], reason), (expected, ''))
+
     def test_display_status_does_not_replace_card_eligibility(self):
         node = mini()
         node['location']['itemInventory']['itemAvailList'][0]['displayStatus'] = False

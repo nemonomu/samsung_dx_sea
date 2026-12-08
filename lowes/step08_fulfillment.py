@@ -458,7 +458,12 @@ def _candidate_display(node, flags=None, now=None, services=None, trace=None):
             if major and kind == 'fasttruck':
                 label = calendar(chosen, kind, relative=False)
                 if label:
-                    result['fastest_delivery'] = 'Get it by ' + label
+                    value = chosen.get('itmConsolidationApptDate') or chosen.get('itmConsolidationDate')
+                    relative_label = date_label(value, now=now, relative=True)
+                    if relative_label == 'Tomorrow' and chosen.get('LOWES_SPEED_CONVENIENCE_NEXT_DAY'):
+                        result['fastest_delivery'] = 'Get it ' + relative_label
+                    else:
+                        result['fastest_delivery'] = 'Get it by ' + label
             elif kind in ('fasttruck', 'expediteddelivery'):
                 issues.append('fast_delivery_title_not_verified')
     return result, ';'.join(dict.fromkeys(issues))
