@@ -447,19 +447,34 @@ def _wait_signin_surface(adapter, timeout_seconds=10):
     return False
 
 
-def _handle_continue_shopping(adapter):
-    button = adapter.find_xpath(
-        "//button[contains(normalize-space(.), 'Continue shopping')]",
-        timeout=2,
-    )
-    if not button:
-        return
+def _handle_continue_shopping(adapter, max_attempts=5):
+    """Continue shopping 화면을 버튼이 사라질 때까지(최대 max_attempts회) 처리한다."""
+    xpath = "//button[contains(normalize-space(.), 'Continue shopping')]"
+    attempts = 0
     try:
-        adapter.click(button)
-        time.sleep(2)
-        print("[LOGIN] Continue shopping page cleared.")
-    except Exception:
-        pass
+        while True:
+            button = adapter.find_xpath(xpath, timeout=2)
+            if not button:
+                if attempts:
+                    print(f"[LOGIN][CHECKPOINT] cleared after {attempts} attempt(s): {adapter.url}")
+                return
+            if attempts >= max_attempts:
+                print(f"[LOGIN][CHECKPOINT] still blocked after {attempts} attempts: {adapter.url}")
+                return
+            attempts += 1
+            print(f"[LOGIN][CHECKPOINT] page detected ({attempts}/{max_attempts}): {adapter.url}")
+            checkbox = (
+                adapter.find_xpath("//input[@id='continueCheck']", timeout=1)
+                or adapter.find_xpath("//label[@for='continueCheck']", timeout=1)
+            )
+            if checkbox:
+                adapter.click(checkbox)
+                print("[LOGIN][CHECKPOINT] 'I am human' checkbox clicked.")
+                time.sleep(1.5)
+            adapter.click(button)
+            time.sleep(2)
+    except Exception as e:
+        print(f"[LOGIN][CHECKPOINT] handling failed: {e}")
 
 
 def _open_signin_from_home(adapter):
