@@ -295,20 +295,79 @@ class AmazonBaseCrawler(BaseCrawler):
     # ====================================================================
     # Bot Detection / Recovery
     # ====================================================================
-    def handle_continue_shopping(self):
-        """Continue shopping 버튼이 있으면 클릭한다."""
-        try:
-            continue_button = self.page.ele("xpath://button[contains(text(), 'Continue shopping')]", timeout=3)
-            if not continue_button:
-                return False
+    CONTINUE_SHOPPING_XPATH = (
+        "xpath://button[contains(normalize-space(.), 'Continue shopping')]"
+        " | //input[@type='submit' and contains(@value, 'Continue shopping')]"
+    )
+    CHECKPOINT_MAX_ATTEMPTS = 5
+    CHECKPOINT_HTML_MAX_FILES = 2
 
-            continue_button.click()
-            print("[INFO] Continue shopping 버튼 클릭")
-            time.sleep(random.uniform(2, 4))
-            return True
+    def _current_url(self):
+        try:
+            return self.page.url or ''
+        except Exception:
+            return ''
+
+    def _save_checkpoint_html(self, label):
+        """checkpoint 화면 HTML 저장. 기존 진단 스냅샷(_debug_html_count)과 개수 제한을 따로 쓴다."""
+        tag = f"checkpoint_{label}_{time.strftime('%H%M%S')}"
+        self.save_debug_html(tag, max_files=self.CHECKPOINT_HTML_MAX_FILES,
+                             counter_attr='_checkpoint_html_count')
+
+    def handle_continue_shopping(self):
+        """Continue shopping 화면이면 통과될 때까지(최대 CHECKPOINT_MAX_ATTEMPTS회) 처리한다.
+
+        'Check the box to continue.' 화면(/checkpoint/continue)은 'I am human' 체크박스
+        (<input id="continueCheck">)를 먼저 클릭해야 버튼이 활성화된다.
+        클릭 후 같은 화면이 다시 나오는 경우가 있어, 버튼이 사라질 때까지 반복한다.
+
+        Returns: 화면을 만났으면 True(통과 여부와 무관), 화면이 없었으면 False.
+        """
+        attempts = 0
+        try:
+            while True:
+                continue_button = self.page.ele(self.CONTINUE_SHOPPING_XPATH,
+                                                timeout=3 if attempts == 0 else 2)
+                if not continue_button:
+                    if attempts:
+                        print(f"[CHECKPOINT] 통과 성공 ({attempts}회 시도) → {self._current_url()}")
+                    return attempts > 0
+
+                if attempts >= self.CHECKPOINT_MAX_ATTEMPTS:
+                    print(f"[CHECKPOINT] 통과 실패: {attempts}회 시도 후에도 화면 유지 → {self._current_url()}")
+                    self._save_checkpoint_html('failed')
+                    return True
+
+                attempts += 1
+                print(f"[CHECKPOINT] 화면 감지 ({attempts}/{self.CHECKPOINT_MAX_ATTEMPTS}): {self._current_url()}")
+                if attempts == 1:
+                    self._save_checkpoint_html('seen')
+
+                # /checkpoint/continue 화면: <input type="checkbox" id="continueCheck"> (label 'I am human')
+                human_checkbox = (
+                    self.page.ele("xpath://input[@id='continueCheck']", timeout=1)
+                    or self.page.ele("xpath://label[@for='continueCheck']", timeout=1)
+                )
+                if human_checkbox:
+                    human_checkbox.click()
+                    time.sleep(random.uniform(1, 2))
+                    try:
+                        checked = self.page.run_js(
+                            "var c = document.getElementById('continueCheck');"
+                            " return c ? c.checked : null;"
+                        )
+                    except Exception:
+                        checked = None
+                    print(f"[CHECKPOINT] 체크박스 클릭 → checked={checked}")
+                else:
+                    print("[CHECKPOINT] 체크박스 없음 (버튼만 있는 화면)")
+
+                continue_button.click()
+                print("[CHECKPOINT] Continue shopping 버튼 클릭")
+                time.sleep(random.uniform(2, 4))
         except Exception as e:
             print(f"[WARNING] Continue shopping 처리 실패: {e}")
-            return False
+            return attempts > 0
 
     def extract_loaded_product_name(self):
         try:
@@ -802,16 +861,16 @@ class AmazonBaseCrawler(BaseCrawler):
         # 최종 실패 — 스크롤/렌더 중 게이트가 새로 떴는지 재확인
         return content, count, self.is_review_gated(page_html)
 
-    def save_debug_html(self, tag, max_files=3):
+    def save_debug_html(self, tag, max_files=3, counter_attr='_debug_html_count'):
         """진단용 HTML 스냅샷을 logs/에 저장 (SIEL maybe_save_html 패턴).
 
         배치당 max_files개까지만 저장해 디스크 폭주를 막는다.
+        counter_attr 를 다르게 주면 기존 진단과 별도로 개수를 센다.
         장애 시 캡처 이미지 대신 실제 DOM으로 원인을 즉시 확인하는 용도.
         """
         try:
-            if not hasattr(self, '_debug_html_count'):
-                self._debug_html_count = 0
-            if self._debug_html_count >= max_files:
+            count = getattr(self, counter_attr, 0)
+            if count >= max_files:
                 return None
             project_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
             logs_dir = os.path.join(project_root, 'logs')
@@ -820,7 +879,7 @@ class AmazonBaseCrawler(BaseCrawler):
             filepath = os.path.join(logs_dir, filename)
             with open(filepath, 'w', encoding='utf-8') as f:
                 f.write(self.page.html)
-            self._debug_html_count += 1
+            setattr(self, counter_attr, count + 1)
             print(f"  [진단] HTML 스냅샷 저장: {filename}")
             return filepath
         except Exception as e:
