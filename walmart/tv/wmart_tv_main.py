@@ -90,7 +90,7 @@ class WalmartTVMainCrawler(WalmartBaseCrawler):
         self.skip_walmart_search = True  # Load configured listing URL directly instead of relying on Walmart home search.
         self.saved_items = set()  # 중복 item 체크용
         self.preowned_keywords = [
-            'Pre-Owned', 'Pre Owned', 'Open Box', 'Open-Box', 'Refurbished'
+            'Pre-Owned', 'Pre Owned', 'Open Box', 'Open-Box', 'Refurbished', 'Used', 'Restored'
         ]  # Preowned 제외 키워드 리스트 (retailer_sku_name에 포함 시 수집 제외)
 
 
