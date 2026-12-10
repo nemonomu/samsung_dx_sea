@@ -43,6 +43,7 @@ from common.amazon_base import AmazonBaseCrawler
 # 비어있는 항목은 dx_xpath_selectors DB에서 가져오거나 새로 작성해서 채워서 테스트
 # ================================================================================
 DETAIL_XPATH_LIST = {
+    'count_of_star_ratings_fallback3': "//*[@id='customerReviews']//*[@data-testid='ratings-histogram-global-ratings']/text()",
     # ===== DT 크롤러 추출 필드 =====
     # 'retailer_sku_name': "//div[@id='title_feature_div']//span[@id='productTitle']/text()",
     # 'final_sku_price': "//div[@id='apex_desktop'][not(.//div[@id='apex_desktop_newAccordionRow'])]//div[contains(@class, 'apex-core-price-identifier')]//span[contains(@class, 'priceToPay')]/span[@aria-hidden='true']",
