@@ -657,7 +657,21 @@ class AmazonBaseCrawler(BaseCrawler):
         예: '3,352 global ratings' -> '3,352'
         """
         text = self.safe_extract_chain(source, field_name) if field_name else source
-        match = re.search(r'[\d,]+', text) if text else None
+        match = re.search(r'[\d,]+', str(text)) if text else None
+        if not match and field_name and source is not None:
+            # Amazon's current histogram uses a test id instead of data-hook.
+            for xpath in (
+                "//*[@id='customerReviews']//*[@data-testid='ratings-histogram-global-ratings']",
+                "//*[@id='customerReviews']//*[@data-hook='total-review-count']",
+                "//*[@id='acrCustomerReviewText']",
+            ):
+                for node in source.xpath(xpath):
+                    value = node.text_content().strip()
+                    match = re.search(r'[\d,]+', value)
+                    if match:
+                        break
+                if match:
+                    break
         return match.group(0) if match else None
 
     def extract_star_rating(self, source, field_name=None):
@@ -665,7 +679,12 @@ class AmazonBaseCrawler(BaseCrawler):
         예: '4.2 out of 5 stars' -> '4.2', '4.2 out of 5' -> '4.2'
         """
         text = self.safe_extract_chain(source, field_name) if field_name else source
-        match = re.search(r'\d+\.?\d*', text) if text else None
+        match = re.search(r'\d+\.?\d*', str(text)) if text else None
+        if not match and field_name and source is not None:
+            for node in source.xpath("//*[@id='customerReviews']//*[@data-testid='ratings-histogram-rating-value']"):
+                match = re.search(r'\d+\.?\d*', node.text_content().strip())
+                if match:
+                    break
         return match.group(0) if match else None
 
     def normalize_sku_popularity(self, value):
