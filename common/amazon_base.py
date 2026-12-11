@@ -314,6 +314,16 @@ class AmazonBaseCrawler(BaseCrawler):
         self.save_debug_html(tag, max_files=self.CHECKPOINT_HTML_MAX_FILES,
                              counter_attr='_checkpoint_html_count')
 
+    def _continue_check_state(self):
+        """'I am human' 체크박스(#continueCheck) 체크 여부. 없거나 읽기 실패 시 None."""
+        try:
+            return self.page.run_js(
+                "var c = document.getElementById('continueCheck');"
+                " return c ? c.checked : null;"
+            )
+        except Exception:
+            return None
+
     def handle_continue_shopping(self):
         """Continue shopping 화면이면 통과될 때까지(최대 CHECKPOINT_MAX_ATTEMPTS회) 처리한다.
 
@@ -348,17 +358,13 @@ class AmazonBaseCrawler(BaseCrawler):
                     self.page.ele("xpath://input[@id='continueCheck']", timeout=1)
                     or self.page.ele("xpath://label[@for='continueCheck']", timeout=1)
                 )
-                if human_checkbox:
+                if human_checkbox and self._continue_check_state() is True:
+                    # 화면이 안 바뀐 채 재시도하면 이미 체크된 상태다. 다시 누르면 체크가 풀린다.
+                    print("[CHECKPOINT] 체크박스 이미 체크됨 → 클릭 생략")
+                elif human_checkbox:
                     human_checkbox.click()
                     time.sleep(random.uniform(1, 2))
-                    try:
-                        checked = self.page.run_js(
-                            "var c = document.getElementById('continueCheck');"
-                            " return c ? c.checked : null;"
-                        )
-                    except Exception:
-                        checked = None
-                    print(f"[CHECKPOINT] 체크박스 클릭 → checked={checked}")
+                    print(f"[CHECKPOINT] 체크박스 클릭 → checked={self._continue_check_state()}")
                 else:
                     print("[CHECKPOINT] 체크박스 없음 (버튼만 있는 화면)")
 
