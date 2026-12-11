@@ -1664,8 +1664,9 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                     review_total = page_total
                     expected_review_count, page_limit, max_page = review_limits(review_total)
                     add_note('review_page1_verified', f'item={item} reviews={review_total}')
-                elif any(review_summary[key] is not None and value is not None and
-                         review_summary[key] != value for key, value in endpoint_summary.items()):
+                elif (not (page_number == 2 and review_total >= 20 and page_total >= 20)
+                      and any(review_summary[key] is not None and value is not None and
+                              review_summary[key] != value for key, value in endpoint_summary.items())):
                     last_reason = 'review page summary differs from page 1'
                     continue
 
