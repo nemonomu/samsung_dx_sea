@@ -4,6 +4,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 from DrissionPage.errors import ContextLostError, PageDisconnectedError
 
+from amazon.tv import continue_shopping
 from amazon.tv.continue_shopping import ContinueShoppingBlocked, ContinueShoppingRetry, handle_product_interstitial
 from common.amazon_base import AmazonBaseCrawler
 from amazon.tv.amazon_tv_dt import AmazonTVDetailCrawler
@@ -32,6 +33,134 @@ class Page:
 
     def get_screenshot(self, path):
         Path(path).write_bytes(b'png')
+
+
+HUMAN_CHECKPOINT = (
+    '<form action="/checkpoint/validate?token=SECRET_QUERY" method="post">'
+    '<input type="hidden" name="token" value="SECRET_VALUE">'
+    '<label for="continueCheck"><input type="checkbox" id="continueCheck" name="continueCheck" value="true">'
+    '<span>I am human</span></label><button{marker}>Continue shopping</button></form>'
+)
+
+
+class Clickable:
+    def __init__(self, action):
+        self.action = action
+
+    def click(self):
+        return self.action()
+
+
+class HumanPage:
+    """Amazon 'Check the box to continue' page shown `shows` times before the product page."""
+
+    def __init__(self, shows=1, extra='', ignored_button_clicks=0):
+        self.shows, self.extra, self.ignored = shows, extra, ignored_button_clicks
+        self.url = 'https://www.amazon.com/checkpoint/continue?token=abc'
+        self.title = 'Amazon.com'
+        self.checked, self.marker = False, None
+        self.box_clicks = self.button_clicks = 0
+
+    @property
+    def html(self):
+        if self.shows <= 0:
+            return '<span id="productTitle">TV</span>'
+        marker = f' data-continue-recovery="{self.marker}"' if self.marker else ''
+        return HUMAN_CHECKPOINT.replace('{marker}', marker) + self.extra
+
+    def run_js(self, script, *args):
+        if script is continue_shopping._CHECKED_JS:
+            return self.checked if self.shows > 0 else None
+        if self.shows <= 0:
+            return 0
+        self.marker = args[0]
+        return -2
+
+    def ele(self, selector, timeout=0):
+        if 'continueCheck' in selector:
+            return Clickable(self.click_box)
+        if 'data-continue-recovery' in selector:
+            return Clickable(self.click_button)
+        return None
+
+    def click_box(self):
+        self.box_clicks += 1
+        self.checked = not self.checked
+
+    def click_button(self):
+        self.button_clicks += 1
+        if not self.checked or self.ignored > 0:
+            self.ignored -= 1
+            return None
+        self.shows -= 1
+        self.checked, self.marker = False, None
+        if self.shows <= 0:
+            self.url = URL
+        return None
+
+    def get_screenshot(self, path):
+        Path(path).write_bytes(b'png')
+
+
+class HumanCheckpointTests(unittest.TestCase):
+    def setUp(self):
+        continue_shopping._human_form_logged = False
+        patcher = patch('amazon.tv.continue_shopping.time.sleep')
+        patcher.start()
+        self.addCleanup(patcher.stop)
+
+    def run_page(self, page, **kwargs):
+        with tempfile.TemporaryDirectory() as folder:
+            try:
+                return handle_product_interstitial(page, URL, folder, **kwargs)
+            finally:
+                self.screenshots = len(list(Path(folder).glob('*.png')))
+
+    def test_checkbox_is_checked_and_exact_product_verified(self):
+        page = HumanPage(shows=1)
+        self.assertTrue(self.run_page(page))
+        self.assertEqual((page.box_clicks, page.button_clicks), (1, 1))
+        self.assertEqual(page.url, URL)
+
+    def test_checkpoint_shown_twice_is_passed_again(self):
+        page = HumanPage(shows=2)
+        self.assertTrue(self.run_page(page))
+        self.assertEqual((page.box_clicks, page.button_clicks), (2, 2))
+
+    def test_checkpoint_persisting_after_five_attempts_is_blocked(self):
+        page = HumanPage(shows=99)
+        with self.assertRaises(ContinueShoppingBlocked) as caught:
+            self.run_page(page)
+        self.assertIn('after 5 attempts', str(caught.exception))
+        self.assertEqual(page.button_clicks, 5)
+        self.assertEqual(self.screenshots, 1)
+
+    def test_checked_box_is_not_clicked_again_when_page_does_not_change(self):
+        page = HumanPage(shows=1, ignored_button_clicks=1)
+        self.assertTrue(self.run_page(page, timeout=0.01))
+        self.assertEqual((page.box_clicks, page.button_clicks), (1, 2))
+
+    def test_captcha_text_on_checkpoint_is_not_clicked(self):
+        page = HumanPage(shows=1, extra='<p>Enter the characters you see below</p>')
+        with self.assertRaises(ContinueShoppingBlocked):
+            self.run_page(page)
+        self.assertEqual((page.box_clicks, page.button_clicks), (0, 0))
+
+    def test_validate_form_is_security_only_without_human_checkpoint(self):
+        source = HUMAN_CHECKPOINT.replace('{marker}', '')
+        self.assertTrue(continue_shopping._security_page(source, 'Amazon.com'))
+        self.assertFalse(continue_shopping._security_page(source, 'Amazon.com', allow_human_checkpoint=True))
+        self.assertTrue(continue_shopping._security_page(
+            '<form action="/checkpoint/validate"></form>', 'Amazon.com', allow_human_checkpoint=True))
+
+    def test_form_is_logged_once_without_values(self):
+        with patch('builtins.print') as printed:
+            self.assertTrue(self.run_page(HumanPage(shows=2)))
+        lines = [str(call.args[0]) for call in printed.call_args_list if call.args]
+        form_lines = [line for line in lines if 'human checkpoint form' in line]
+        self.assertEqual(form_lines, ['[CONTINUE SHOPPING] human checkpoint form: action=/checkpoint/validate '
+                                      'method=post inputs=[hidden:token, checkbox:continueCheck, button:]'])
+        self.assertFalse(any('SECRET' in line for line in lines))
 
 
 class ContinueShoppingTests(unittest.TestCase):

@@ -28,6 +28,17 @@ class Handler(BaseHTTPRequestHandler):
                     I am human</label>
                 <button disabled>Continue shopping</button>
                 </form>"""
+        elif self.path in ('/human', '/human-twice'):
+            # Amazon /checkpoint/continue structure; '/human-twice' shows the checkpoint once more.
+            target = '/human' if self.path == '/human-twice' else '/dp/' + ASIN
+            body = f"""<form action="/checkpoint/validate" method="post">
+                <input type="hidden" name="token" value="fixture">
+                <label for="continueCheck" style="display:flex"><input type="checkbox" id="continueCheck"
+                    name="continueCheck" value="true"
+                    onchange="document.querySelector('button').disabled = !this.checked">
+                    <span>I am human</span></label>
+                <button type="button" disabled onclick="location.href='{target}'">Continue shopping</button>
+                </form>"""
         elif self.path == '/checkbox-only':
             body = '<input type="checkbox" aria-label="I\'m human">'
         elif self.path == '/interstitial':
@@ -102,6 +113,13 @@ try:
         images = list(Path(folder).glob('*.png'))
         assert len(images) == 2 and all(p.stat().st_size > 100 for p in images)
         print('LOCAL FIXTURE: mismatch and security screenshots passed')
+
+        for route in ('/human', '/human-twice'):
+            browser.get(page.base + route)
+            started = perf_counter()
+            assert handle_product_interstitial(page, URL, folder) is True
+            assert page.url == URL, page.url
+            print(f'LOCAL FIXTURE: {route} checkbox checked and exact PDP verified in {perf_counter() - started:.2f}s')
 
         second_tab = browser.new_tab(url=page.base + '/dp/' + ASIN)
         second_page = FixturePage(second_tab, page.base)
