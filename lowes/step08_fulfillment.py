@@ -178,6 +178,17 @@ def service_selection(response, *, trace=None):
                   else {'invalid_option': True} for item in services[key]]
             for key in ('ILB', 'LAB') if key in services
         }
+        options = [item for key in ('ILB', 'LAB') for item in services.get(key, [])]
+        # Only an optional premium offer may be disregarded for ordinary delivery.
+        # RTF has its own default-selection rules.
+        if (not services.get('CUSTOM_RTF') and options
+                and all(isinstance(item, dict)
+                        and isinstance(item.get('isPremiumInstallation', False), bool)
+                        and all(item.get(k, False) is False for k in
+                                ('selected', 'isDefaultSelected', 'mandatory'))
+                        for item in options)
+                and any(item.get('isPremiumInstallation') is True for item in options)):
+            trace['optional_premium_installation'] = True
     # Premium/default installation or assembly can change the selected method.
     for key in ('ILB', 'LAB'):
         for item in services.get(key) or []:
@@ -447,7 +458,12 @@ def _candidate_display(node, flags=None, now=None, services=None, trace=None):
             if major and kind == 'fasttruck':
                 label = calendar(chosen, kind, relative=False)
                 if label:
-                    result['fastest_delivery'] = 'Get it by ' + label
+                    value = chosen.get('itmConsolidationApptDate') or chosen.get('itmConsolidationDate')
+                    relative_label = date_label(value, now=now, relative=True)
+                    if relative_label == 'Tomorrow' and chosen.get('LOWES_SPEED_CONVENIENCE_NEXT_DAY'):
+                        result['fastest_delivery'] = 'Get it ' + relative_label
+                    else:
+                        result['fastest_delivery'] = 'Get it by ' + label
             elif kind in ('fasttruck', 'expediteddelivery'):
                 issues.append('fast_delivery_title_not_verified')
     return result, ';'.join(dict.fromkeys(issues))
