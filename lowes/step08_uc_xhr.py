@@ -432,6 +432,15 @@ def collect_fulfillment_display(driver, sku, response, store, flag_cache):
         except Exception as exc:
             service_reason = 'services_' + type(exc).__name__
     values, reason = api_display(node, flags, services=services, trace=trace)
+    if (service_reason == 'unsupported_default_service' and trace
+            and trace.get('optional_premium_installation') and trace.get('delivery_method') == 'delivery'
+            and reason == 'unknown_service_selection' and not values['delivery_availability']
+            and values['available_quantity_for_purchase_delivery'] not in (None, '')):
+        ordinary_services = {'rtf': False, 'eligible_methods': None}
+        candidate, candidate_reason = api_display(node, flags, services=ordinary_services)
+        if candidate['delivery_availability']:
+            values['delivery_availability'] = candidate['delivery_availability']
+            services, service_reason, reason = ordinary_services, '', candidate_reason
     pickup, pickup_reason = pickup_display(node, payload.get('storeDetails'), flags)
     values.update(pickup)
     reasons = ';'.join(dict.fromkeys(x for x in (reason, pickup_reason, service_reason) if x))

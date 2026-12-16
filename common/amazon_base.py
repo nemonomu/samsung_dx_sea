@@ -812,6 +812,7 @@ class AmazonBaseCrawler(BaseCrawler):
     REVIEW_GATE_MARKERS = (
         'reviews require account verification',
         'account verification required',
+        'sign in to see customer reviews',
     )
 
     def is_review_gated(self, page_html=None):
