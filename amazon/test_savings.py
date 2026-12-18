@@ -140,7 +140,8 @@ class AmazonSavingsSaveTests(unittest.TestCase):
 
     @staticmethod
     def product():
-        return dict(id=123, item='test-item', redirect=False,
+        return dict(id=123, item='B0HF1XFJKR',
+                    product_url='https://www.amazon.com/dp/B0HF1XFJKR', redirect=False,
                     original_sku_price='$1,499.99', final_sku_price='$847.99',
                     savings='-21%', star_rating='4.5',
                     detailed_review_content='test review')
@@ -192,7 +193,7 @@ class AmazonSavingsSaveTests(unittest.TestCase):
             ):
                 with self.subTest(crawler=cls.__name__, raw=raw):
                     crawler = self.make_crawler(cls)
-                    crawler.page = Mock(html=markup, url='https://example.test/product')
+                    crawler.page = Mock(html=markup, url='https://www.amazon.com/dp/B0HF1XFJKR')
                     crawler.page.run_js.return_value = markup
                     crawler.xpaths = {}
                     crawler.product_type = 'tv'
@@ -223,7 +224,7 @@ class AmazonSavingsSaveTests(unittest.TestCase):
                     crawler.resolve_hidden_price_from_cart = Mock(
                         side_effect=lambda tree, *args: ('$699.99', False, None, tree, None))
                     product = self.product()
-                    product.update(product_url='https://example.test/product', savings='-99%')
+                    product.update(savings='-99%')
                     # crawl_detail is inherited from the detail module by UPDATE.
                     detail_module = importlib.import_module(self.crawlers[0].__module__)
                     with redirect_stdout(io.StringIO()), patch.object(detail_module.time, 'sleep'):
@@ -237,10 +238,9 @@ class AmazonSavingsSaveTests(unittest.TestCase):
     def test_failed_detail_collection_clears_previous_percentage(self):
         for cls in self.crawlers:
             crawler = self.make_crawler(cls)
-            crawler.page = Mock(url='https://example.test/product')
+            crawler.page = Mock(url='https://www.amazon.com/dp/B0HF1XFJKR')
             crawler.page.get.side_effect = RuntimeError('test page failure')
             product = self.product()
-            product['product_url'] = 'https://example.test/product'
             with redirect_stdout(io.StringIO()):
                 result = crawler.crawl_detail(product)
             self.assertIsNone(result['savings'])
@@ -308,7 +308,8 @@ class AmazonSavingsSaveTests(unittest.TestCase):
     def test_listing_only_insert_without_original_price_is_null(self):
         for cls in (self.crawlers[0],):
             crawler = self.make_crawler(cls)
-            product = {'item': 'test-item', 'final_sku_price': '$847.99'}
+            product = {'item': 'B0HF1XFJKR', 'product_url': 'https://www.amazon.com/dp/B0HF1XFJKR',
+                       'final_sku_price': '$847.99'}
             self.assertTrue(crawler.save_to_retail_com(product))
             self.assertIsNone(self.saved_data(crawler)[1]['savings'])
 

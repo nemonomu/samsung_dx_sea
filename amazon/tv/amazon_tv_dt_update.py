@@ -212,6 +212,10 @@ class AmazonTVDetailUpdateCrawler(AmazonTVDetailCrawler):
             print(f"[ERROR] DB update failed: id가 없음")
             return False
 
+        if not self._item_url_consistent(product):
+            print(f"[ERROR] DB update skipped: item/URL ASIN mismatch or unverifiable: id={row_id}")
+            return False
+
         price_recovery = self.mode == self.MODE_PRICE_NULL
         if price_recovery:
             if product.get('redirect') or product.get('item') not in self.asins:
@@ -256,6 +260,10 @@ class AmazonTVDetailUpdateCrawler(AmazonTVDetailCrawler):
                     **build_amazon_extracted_data(product, self.EXTRACTED_FIELDS),
                     **update_meta,
                 }
+                # A redirect or conflicting Screen Size positions must not
+                # overwrite an existing value with an unverified NULL.
+                if product.get('_screen_size_unresolved'):
+                    update_data.pop('screen_size', None)
             if price_recovery:
                 update_data['final_sku_price'] = recovered_price
 

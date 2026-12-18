@@ -51,6 +51,10 @@ from amazon.tv.continue_shopping import (
     _failure as record_continue_failure,
 )
 from amazon.tv.scrapling_backup import recover_detail as scrapling_recover_detail, security_failure
+from amazon.tv.amazon_tv_screen_size import (
+    choose_screen_size, exact_item_model_number, page_identity_matches,
+    page_screen_sizes,
+)
 
 from common.amazon_base import AmazonBaseCrawler
 from common.tv_rating_evidence import TVRatingEvidence, amazon_observation
@@ -346,7 +350,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             return None
 
     def resolve_loaded_product_url_for_tv(self, product, product_url, previous_url=None):
-        """SIEL-style redirect handling: ASIN mismatch + same name collects landing."""
+        """Keep the listing identity when the loaded page has another ASIN."""
         current_url = self.page.url
 
         if previous_url and current_url == previous_url:
@@ -381,28 +385,14 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 '_landing_retailer_sku_name': landing_name,
             })
 
-            if same_name_redirect:
-                product['_redirect_decision'] = 'same_name_collect_landing'
-                product['_redirect_use_landing'] = True
-                product['item'] = current_item or original_item
-                print(
-                    "  [WARNING] detail redirect collect: listed ASIN != landing ASIN but names match "
-                    f"listed={original_item} landing={current_item} landing_url={current_url}"
-                )
-                self.detail_report['redirects'].append({
-                    'url': product_url,
-                    'landing_url': current_url,
-                    'asin': original_item,
-                    'landing_asin': current_item,
-                    'decision': product['_redirect_decision'],
-                    'listing_name': listing_name,
-                    'landing_name': landing_name,
-                })
-                return current_url, True
-
+            # Matching titles do not establish identity across different ASINs.
+            # Keep the original item and product_url together, and do not
+            # collect details from the landing page under either identity.
+            product.pop('_redirect_use_landing', None)
             product.update({
                 '_detail_skip': 'asin_mismatch',
-                '_redirect_decision': 'name_mismatch_listing_only',
+                '_redirect_decision': ('same_name_listing_only' if same_name_redirect
+                                       else 'name_mismatch_listing_only'),
             })
             print(
                 "  [WARNING] detail skip: listed ASIN != landing ASIN "
@@ -421,6 +411,15 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             return current_url, False
 
         return current_url, False
+
+    def _item_url_consistent(self, product):
+        """A present item must match the ASIN in its product URL."""
+        item = product.get('item')
+        if not item:
+            return True
+        url_asin = self.extract_item(product.get('product_url'))
+        return bool(isinstance(url_asin, str) and url_asin
+                    and str(item).strip().upper() == url_asin.upper())
 
     # ========================================================================
     # Run
@@ -1146,6 +1145,9 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 print(f"  [SKIP] product_url 없음 → 크롤링/저장 건너뜀")
                 return None
 
+            # Redirect handling may replace product['item'] with the landing ASIN.
+            requested_asin = self.extract_item(product_url)
+
             # 현재 URL 저장 (로드 전)
             previous_url = self.page.url if self.page else None
 
@@ -1297,6 +1299,14 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             mst_screen_size, mst_sku, mst_model_year = self.get_tv_specs_from_mst(item)
 
             sku, sku_source, page_sku = self.extract_sku(tree, mst_sku, found_section, self.product_type)
+            landing_asin = self.extract_item(self.page.url)
+            same_asin = page_identity_matches(tree, requested_asin, landing_asin)
+            verified_model = None
+            if same_asin and str(mst_sku or '').strip().lower() == 'sorry':
+                verified_model = exact_item_model_number(tree)
+                if verified_model:
+                    sku, sku_source = verified_model, 'Item Model Number'
+            product['_verified_sorry_model'] = verified_model
             page_model_year = self.extract_model_year(tree)
             model_year = mst_model_year or page_model_year
             model_year_source = "MST" if mst_model_year else ("Details" if page_model_year else None)
@@ -1305,7 +1315,15 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 product.get('retailer_sku_name'),
                 tree,
                 mst_screen_size,
+                requested_asin=requested_asin,
+                landing_asin=landing_asin,
+                redirect=product.get('redirect'),
             )
+            evidence = getattr(self, '_last_screen_size_evidence', None)
+            if isinstance(evidence, dict):
+                product['_screen_size_unresolved'] = evidence.get('reason') in (
+                    'asin_mismatch_or_unknown', 'screen_size_positions_conflict',
+                )
 
             # ========== 3단계: 리뷰 관련 필드 ==========
             self.move_to_review_section(has_review_link)
@@ -1489,6 +1507,18 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 updates = []
                 params = []
                 existing_sku_value = str(existing_sku).strip() if existing_sku else ''
+                verified_model = product.get('_verified_sorry_model')
+                if (existing_sku_value.lower() == 'sorry' and verified_model
+                        and new_sku == verified_model):
+                    cursor.execute("""
+                        UPDATE tv_item_mst SET sku = %s, updated_at = %s
+                        WHERE item = %s AND account_name = %s AND is_product = TRUE
+                          AND lower(btrim(sku)) = 'sorry'
+                          AND (SELECT count(*) FROM tv_item_mst
+                               WHERE item = %s AND account_name = %s AND is_product = TRUE) = 1
+                    """, (verified_model, datetime.now(), item, self.account_name,
+                          item, self.account_name))
+                    self.db_conn.commit()
                 can_update_sku = (
                     new_sku
                     and existing_sku_value.lower() in ('', 'no sku')
@@ -1545,6 +1575,9 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             return False
 
         self.ensure_listing_item(product)
+        if not self._item_url_consistent(product):
+            print(f"[ERROR] DB save skipped: item/URL ASIN mismatch or unverifiable: {product.get('item')}")
+            return False
         if 'redirect' not in product:
             product['redirect'] = False
 
@@ -1661,39 +1694,23 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
 
         return None
 
-    def extract_screen_size(self, retailer_sku_name, tree, mst_screen_size):
-        """screen_size 최종값 결정. MST 값이 있으면 우선 사용하고, 없을 때만 페이지 추출값을 사용한다."""
-        page_screen_size = None
-        page_source = None
-
-        if retailer_sku_name:
-            screen_size = self.extract_screen_size_by_regex(
-                retailer_sku_name,
-                r'(\d+\.?\d*)(?:[\s-]*inch(?:es)?|["“”″])',
-                'retailer_sku_name',
-            )
-            if screen_size:
-                page_screen_size = screen_size
-                page_source = "제품명"
-
-        if not page_screen_size and tree is not None:
-            screen_size = self.safe_extract_chain(tree, 'screen_size')
-            if screen_size:
-                screen_size = self.extract_screen_size_by_regex(
-                    screen_size,
-                    r'([\d.]+)\s*(?:in(?:ch(?:es)?)?|")?',
-                    'XPath',
-                )
-                if screen_size:
-                    page_screen_size = screen_size
-                    page_source = "Details"
-
-        if mst_screen_size:
-            return mst_screen_size, "MST", page_screen_size
-        if page_screen_size:
-            return page_screen_size, page_source, page_screen_size
-
-        return None, None, None
+    def extract_screen_size(self, retailer_sku_name, tree, mst_screen_size,
+                            requested_asin=None, landing_asin=None, redirect=None):
+        """Select verified option/title, page Screen Size, or master fallback."""
+        fallback = None
+        if (tree is not None and page_identity_matches(tree, requested_asin, landing_asin)
+                and not page_screen_sizes(tree)):
+            fallback = self.safe_extract_chain(tree, 'screen_size')
+        if tree is None:
+            self._last_screen_size_evidence = {'reason': 'asin_mismatch_or_unknown'}
+            return None, None, None
+        result, source, page_size, evidence = choose_screen_size(
+            tree, retailer_sku_name, mst_screen_size, requested_asin, landing_asin, fallback,
+        )
+        evidence['redirect'] = redirect
+        self._last_screen_size_evidence = evidence
+        print(f"  [SCREEN_SIZE] {evidence!r} result={result!r} source={source!r}")
+        return result, source, page_size
 
     def extract_screen_size_by_regex(self, text, pattern, source):
         """정규식으로 screen_size 숫자를 추출해 'N inches'로 반환한다."""
