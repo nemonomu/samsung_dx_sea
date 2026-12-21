@@ -4,11 +4,12 @@ import argparse
 import csv
 import json
 import re
-from collections import defaultdict
+from collections import Counter, defaultdict
 from dataclasses import dataclass
 from decimal import Decimal
 from html.parser import HTMLParser
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 from urllib.parse import unquote, urlsplit
 
 
@@ -35,13 +36,15 @@ DOMAINS = {
 MASTER_TABLES = {"TV": "public.tv_item_mst", "REF": "public.ref_item_mst"}
 SOURCE_KINDS = {
     "retail_snapshot", "retail_row_export", "captured_batch_output", "master_snapshot",
-    "amazon_diff_log", "amazon_detail_html", "seller_observation",
+    "amazon_diff_log", "amazon_detail_html", "amazon_detail_capture", "seller_observation",
+    "bestbuy_identity_capture",
 }
 COLUMNS = (
     "category", "retailer", "batch_id", "item", "field", "status", "reason",
     "master_table", "master_id", "old_value", "observed_value", "proposed_value",
     "retail_value", "product_url", "evidence_quote", "batch_source", "batch_kind",
     "master_source", "evidence_source", "observed_at", "retail_row_ids", "source_occurrences",
+    "reason_code", "detail_gap", "master_gap", "identity_gap", "identity_source",
 )
 REASONS = {
     "no_saved_batch": "저장된 배치 원본을 찾지 못함",
@@ -64,6 +67,19 @@ REASONS = {
     "different_master_field": "같은 상품의 원문과 마스터가 달라 정정 검토",
     "new_master_item": "완전한 마스터 기준본에 해당 상품 키가 없어 신규 등록 검토",
     "same_value": "원문 관측값과 마스터 기준값이 일치",
+}
+DETAIL_GAPS = {
+    "no_same_product_detail": "동일 상품·옵션의 상세 HTML/JSON 또는 제원 관측본",
+    "no_batch_link": "기존 상세 원본을 해당 배치에 연결할 배치 로그 또는 응답",
+    "conflicting_detail": "상충하는 제원 표기 중 마스터 필드 정의에 해당하는 판매자 원문",
+}
+MASTER_GAPS = {
+    "no_master_table_mapping": "운영 소비 경로·마스터 테이블·상품 키 매핑",
+    "no_master_key": "같은 상품의 마스터 조회 키를 확인할 원본",
+    "no_master_row": "해당 상품의 실제 마스터 행 또는 전체 범위 사본",
+    "multiple_master_rows": "중복 또는 상충 행을 판별할 마스터 사본",
+    "no_master_field": "해당 제원 컬럼이 포함된 마스터 사본",
+    "different_master_version": "해당 배치가 참조한 시점의 마스터 사본",
 }
 MISSING = {"", "-", "n/a", "na", "none", "null", "no sku", "sorry", "redirect"}
 INCHES = re.compile(r'(?<![\d.])(\d{1,3}(?:\.\d+)?)\s*[-–]?\s*(?:inches\b|inch\b|["″])', re.I)
@@ -232,25 +248,65 @@ def joined_sources(paths):
     return " | ".join(sorted(set(paths)))
 
 
+def manifest_files(path):
+    return [path] if path.is_file() else sorted(entry for entry in path.parent.glob(path.name) if entry.is_file())
+
+
+def load_manifest(path):
+    data = json.loads(path.read_text(encoding="utf-8-sig"))
+    path_lists = [path]
+    for pattern in data.get("source_manifests", []):
+        path_lists.extend(manifest_files(path.parent / pattern))
+    sources, targets = [], []
+    for child in dict.fromkeys(file.resolve() for file in path_lists):
+        contents = data if child == path.resolve() else json.loads(child.read_text(encoding="utf-8-sig"))
+        sources.extend({**source, "path": child.parent / source["path"]} for source in contents["sources"])
+        targets.extend(contents.get("master_targets", []))
+    return sources, targets
+
+
+def amazon_captured_specs(path):
+    """Read the independent PDP capture, never the crawler's master-enriched output."""
+    row = json.loads(path.read_text(encoding="utf-8-sig"))
+    item = path.stem.upper()
+    if not (row.get("pdp_page") is True and row.get("url_asin") == item
+            and row.get("input_asins") == [item]
+            and url_item("Amazon", clean(row.get("requested"))) == item
+            and url_item("Amazon", clean(row.get("url"))) == item):
+        return
+    labels = {
+        "sku": ("Mfr Part Number", "Manufacturer Part Number", "Model Number", "Item model number", "SKU Number"),
+        "model_year": ("Model Year",),
+    }
+    for field, product_labels in labels.items():
+        for label in product_labels:
+            prefix = label + " "
+            for spec in row.get("spec_rows", []):
+                if isinstance(spec, str) and spec.startswith(prefix):
+                    value = option_value(field, spec[len(prefix):])
+                    if value and "BNDL_" not in value.upper():
+                        yield item, field, Evidence(value, spec, str(path))
+
+
 def read_inputs(manifest_path):
-    data = json.loads(manifest_path.read_text(encoding="utf-8-sig"))
+    sources, configured_targets = load_manifest(manifest_path)
     batches = defaultdict(list)
     snapshots = defaultdict(list)
     evidence = defaultdict(list)
     differences = defaultdict(list)
     missing = defaultdict(list)
+    bestbuy_aliases = defaultdict(dict)
     complete = set()
-    amazon_diff_items = set()
+    amazon_diff_fields = defaultdict(set)
     targets = {("TV", retailer): (MASTER_TABLES["TV"], "item") for retailer in SCOPE["TV"]}
     targets["REF", "Lowes"] = MASTER_TABLES["REF"], "sku"
-    for target in data.get("master_targets", []):
+    for target in configured_targets:
         category, retailer = target["category"], target["retailer"]
         if retailer not in SCOPE[category] or target["key"] not in {"item", "sku"}:
             raise ValueError(f"Unsupported master target: {target}")
         targets[category, retailer] = target["table"], target["key"]
 
-    sources = sorted(data["sources"], key=lambda source: source["kind"] != "amazon_diff_log")
-    for source in sources:
+    for source in sorted(sources, key=lambda source: source["kind"] != "amazon_diff_log"):
         category = source["category"]
         retailers = (source["retailer"],) if source.get("retailer") else SCOPE[category]
         kind = source["kind"]
@@ -261,9 +317,8 @@ def read_inputs(manifest_path):
         for retailer in retailers:
             if retailer not in SCOPE[category]:
                 raise ValueError(f"Unsupported SEA scope: {category}/{retailer}")
-        path = manifest_path.parent / source["path"]
-        paths = [path] if path.is_file() else sorted(path.parent.glob(path.name))
-        files = [entry.resolve() for entry in paths if entry.is_file()]
+        path = source["path"]
+        files = [entry.resolve() for entry in manifest_files(path)]
         if not files:
             for retailer in retailers:
                 missing[category, retailer].append(f"{path} (missing)")
@@ -274,23 +329,39 @@ def read_inputs(manifest_path):
                 if kind == "amazon_diff_log":
                     for batch, item, field, old, new, location in amazon_differences(filename):
                         differences[category, "Amazon", batch, item, field].append((old, new, location))
-                        if field == "screen_size":
-                            amazon_diff_items.add(item)
+                        amazon_diff_fields[item].add(field)
                     continue
                 if kind == "amazon_detail_html":
-                    if filename.stem.upper() not in amazon_diff_items:
+                    if "screen_size" not in amazon_diff_fields.get(filename.stem.upper(), ()):
                         continue
                     observation = amazon_screen(filename)
                     if observation:
                         item, reading = observation
                         evidence[category, "Amazon", item, "screen_size"].append(reading)
                     continue
+                if kind == "amazon_detail_capture":
+                    diff_fields = amazon_diff_fields.get(filename.stem.upper(), set()) - {"screen_size"}
+                    if diff_fields:
+                        for item, field, reading in amazon_captured_specs(filename):
+                            if field in diff_fields:
+                                evidence[category, "Amazon", item, field].append(reading)
+                    continue
+                if kind == "bestbuy_identity_capture":
+                    for row in read_rows(filename):
+                        numeric_sku = clean(row.get("sku"))
+                        bs_id = clean(row.get("bsin")).upper()
+                        url = clean(row.get("url"))
+                        if numeric_sku.isdigit() and re.fullmatch(r"[A-Z0-9]{10}", bs_id):
+                            if url_item("Bestbuy", url) == bs_id and urlsplit(url).path.endswith("/sku/" + numeric_sku):
+                                bestbuy_aliases[category, numeric_sku][bs_id] = str(filename)
+                    continue
 
                 file_rows = list(read_rows(filename))
                 for row in file_rows:
                     item = clean(row.get("item")).upper()
                     url = clean(row.get("product_url"))
-                    retailer = clean(row.get("account_name")) or source.get("retailer") or retailer_for_url(url)
+                    url_retailer = retailer_for_url(url)
+                    retailer = clean(row.get("account_name")) or url_retailer or source.get("retailer")
                     if retailer not in retailers or clean(row.get("country")).upper() not in ("", "SEA", "US"):
                         continue
                     record = SavedRow(row, str(filename), kind)
@@ -332,11 +403,12 @@ def read_inputs(manifest_path):
                     else:
                         missing[category, retailer].append(f"{filename} (master completeness unverified)")
 
-    return batches, snapshots, evidence, differences, missing, complete, targets
+    return batches, snapshots, evidence, differences, missing, complete, targets, bestbuy_aliases
 
 
 def result(row, status, reason, **values):
-    return {**row, **values, "status": status, "reason": f"{reason} | {REASONS[reason]}"}
+    return {**row, **values, "status": status, "reason_code": reason,
+            "reason": f"{reason} | {REASONS[reason]}"}
 
 
 def inspect_field(meta, field, records, matching, readings, diffs, full_snapshot):
@@ -356,16 +428,17 @@ def inspect_field(meta, field, records, matching, readings, diffs, full_snapshot
         if clean(matching[0].data.get("is_product")).lower() in {"false", "f", "0"}:
             return result(row, "보류", "product_excluded")
     if not latest:
-        return result(row, "보류", "product_option_unverified" if diffs else "retail_copy_only")
+        return result(row, "보류", "product_option_unverified" if diffs else "retail_copy_only",
+                      detail_gap="no_same_product_detail")
     if any(not same_value(field, latest.value, reading.value) for reading in readings[1:]):
-        return result(row, "보류", "conflicting_observations")
+        return result(row, "보류", "conflicting_observations", detail_gap="conflicting_detail")
     if not any(batch == meta["batch_id"] and batch for batch in (r.batch_id for r in readings)):
         if not diffs or any(not same_value(field, latest.value, new) for _, new, _ in diffs):
-            return result(row, "보류", "batch_observation_unavailable")
+            return result(row, "보류", "batch_observation_unavailable", detail_gap="no_batch_link")
     if matching and field not in matching[0].data:
-        return result(row, "보류", "snapshot_field_missing")
+        return result(row, "보류", "snapshot_field_missing", master_gap="no_master_field")
     if matching and any(not same_value(field, old, value) for value, _, _ in diffs):
-        return result(row, "보류", "batch_master_differs")
+        return result(row, "보류", "batch_master_differs", master_gap="different_master_version")
     if not matching and not full_snapshot:
         return result(row, "보류", "master_snapshot_missing")
     proposed = option_value(field, latest.value)
@@ -382,7 +455,7 @@ def inspect_field(meta, field, records, matching, readings, diffs, full_snapshot
 
 
 def replay(manifest_path):
-    batches, snapshots, evidence, differences, missing, complete, targets = read_inputs(manifest_path)
+    batches, snapshots, evidence, differences, missing, complete, targets, aliases = read_inputs(manifest_path)
     scope_batches = {(category, retailer) for category, retailer, *_ in batches}
     for category, retailers in SCOPE.items():
         for retailer in retailers:
@@ -398,7 +471,36 @@ def replay(manifest_path):
     for (category, retailer, batch, item), records in sorted(batches.items()):
         urls = {clean(r.data.get("product_url")) for r in records if clean(r.data.get("product_url"))}
         ids = {url_item(retailer, url) for url in urls}
-        target = targets.get((category, retailer))
+        scope = (category, retailer)
+        target = targets.get(scope)
+        identity_sources = []
+        if retailer == "Bestbuy":
+            for numeric_sku in ids - {item, ""}:
+                pair = aliases.get((category, numeric_sku), {})
+                if set(pair) == {item}:
+                    identity_sources.append(pair[item])
+            if len(identity_sources) == len(ids - {item, ""}) and "" not in ids and ids:
+                ids = {item}
+        key = item
+        if target and target[1] == "sku":
+            models = {option_value("sku", record.data.get("sku")).upper() for record in records}
+            models.discard("")
+            key = next(iter(models)) if len(models) == 1 else ""
+        matching = snapshots.get((*scope, key), [])
+        master_gap = ""
+        if not target:
+            master_gap = "no_master_table_mapping"
+        elif not key:
+            master_gap = "no_master_key"
+        elif len(matching) > 1:
+            master_gap = "multiple_master_rows"
+        elif not matching and scope not in complete:
+            master_gap = "no_master_row"
+        item_evidence = {
+            field: [reading for reading in evidence.get((*scope, item, field), ())
+                    if not reading.batch_id or reading.batch_id == batch]
+            for field in FIELDS[category]
+        }
         meta = {"category": category, "retailer": retailer, "batch_id": batch, "item": item,
                 "product_url": min(urls, default=""), "source_occurrences": len(records),
                 "batch_source": joined_sources(r.source for r in records),
@@ -407,38 +509,31 @@ def replay(manifest_path):
                     clean(r.data.get("crawl_datetime") or r.data.get("crawl_strdatetime"))
                     for r in records if r.data.get("crawl_datetime") or r.data.get("crawl_strdatetime")),
                 "retail_row_ids": joined_sources(clean(r.data.get("id")) for r in records if r.data.get("id")),
-                "master_table": target[0] if target else ""}
+                "master_table": target[0] if target else "",
+                "master_gap": master_gap,
+                "master_source": joined_sources(record.source for record in matching),
+                "identity_source": joined_sources(identity_sources),
+                "detail_gap": "" if any(item_evidence.values()) else "no_same_product_detail"}
         if ids != {item}:
-            yield result(meta, "보류", "saved_copy_missing_identity")
+            yield result(meta, "보류", "saved_copy_missing_identity", identity_gap="url_item_match")
             continue
         if any(clean(r.data.get("is_redirect", r.data.get("redirect"))).lower()
                in {"true", "t", "1"} for r in records):
-            yield result(meta, "보류", "batch_redirect")
+            yield result(meta, "보류", "batch_redirect", identity_gap="redirect_option")
             continue
-        if not target:
+        if not (target and key):
             yield result(meta, "보류", "master_target_unmapped")
             continue
         fields = [field for field in FIELDS[category]
-                  if (category, retailer, item, field) in evidence
+                  if item_evidence[field]
                   or (category, retailer, batch, item, field) in differences]
         if not fields:
             yield result(meta, "보류", "retail_copy_only")
             continue
-        key = item
-        if target[1] == "sku":
-            models = {clean(record.data.get(target[1])).upper() for record in records}
-            models.difference_update({value.upper() for value in MISSING})
-            key = next(iter(models)) if len(models) == 1 else ""
-            if not key:
-                yield result(meta, "보류", "master_target_unmapped")
-                continue
-        matching = snapshots[category, retailer, key]
         for field in fields:
-            readings = [r for r in evidence[category, retailer, item, field]
-                        if not r.batch_id or r.batch_id == batch]
-            yield inspect_field(meta, field, records, matching, readings,
+            yield inspect_field({**meta, "detail_gap": ""}, field, records, matching, item_evidence[field],
                                 differences[category, retailer, batch, item, field],
-                                (category, retailer) in complete)
+                                scope in complete)
 
 
 def spreadsheet_text(value):
@@ -447,17 +542,87 @@ def spreadsheet_text(value):
     return value
 
 
+def coverage_summary(rows, baseline_rows):
+    current = defaultdict(list)
+    baseline = defaultdict(Counter)
+    for row in rows:
+        current[row["category"], row["retailer"]].append(row)
+    for row in baseline_rows:
+        if row["status"] == "보류":
+            baseline[row["category"], row["retailer"]][row["reason"].split(" | ", 1)[0]] += 1
+    for category, retailers in SCOPE.items():
+        for retailer in retailers:
+            scope = (category, retailer)
+            records = current[scope]
+            status = Counter(row["status"] for row in records)
+            held = [row for row in records if row["status"] == "보류"]
+            details = Counter(row["detail_gap"] for row in held if row.get("detail_gap"))
+            masters = Counter(row["master_gap"] for row in held if row.get("master_gap"))
+            identity = Counter(row["identity_gap"] for row in held if row.get("identity_gap"))
+            yield {
+                "category": category, "retailer": retailer,
+                "baseline_holds": sum(baseline[scope].values()),
+                "baseline_reasons": counting_text(baseline[scope], REASONS),
+                "holds": status["보류"], "candidates": status["변경 후보"], "matches": status["일치"],
+                "holds_without_detail": sum(details.values()), "detail_inputs_needed": counting_text(details, DETAIL_GAPS),
+                "holds_without_master": sum(masters.values()), "master_inputs_needed": counting_text(masters, MASTER_GAPS),
+                "holds_without_identity": sum(identity.values()),
+                "identity_inputs_needed": counting_text(identity, {
+                    "url_item_match": "배치 URL과 상품 ID를 연결하는 판매처 원본",
+                    "redirect_option": "리다이렉트 후 실제 상품·선택 옵션 원문",
+                }),
+                "batch_ids": joined_sources(row["batch_id"] for row in records if row.get("batch_id")),
+            }
+
+
+def counting_text(counts, labels):
+    return " | ".join(f"{labels[reason]} {count}행" for reason, count in counts.most_common())
+
+
+def write_csv(path, columns, rows, replace):
+    if not replace:
+        with path.open("x", encoding="utf-8-sig", newline="") as target:
+            write_rows(target, columns, rows)
+        return
+    with NamedTemporaryFile(mode="w", encoding="utf-8-sig", newline="", suffix=".tmp",
+                            prefix=path.stem + "-", dir=path.parent, delete=False) as temporary:
+        staged = Path(temporary.name)
+    try:
+        with staged.open("w", encoding="utf-8-sig", newline="") as target:
+            write_rows(target, columns, rows)
+        staged.replace(path)
+    finally:
+        staged.unlink(missing_ok=True)
+
+
+def write_rows(target, columns, rows):
+    writer = csv.DictWriter(target, fieldnames=columns)
+    writer.writeheader()
+    writer.writerows({key: spreadsheet_text(value) for key, value in row.items()} for row in rows)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--manifest", type=Path, required=True)
     parser.add_argument("--output", type=Path, required=True)
+    parser.add_argument("--summary", type=Path)
+    parser.add_argument("--baseline", type=Path)
+    parser.add_argument("--replace", action="store_true", help="Atomically replace each completed CSV.")
     args = parser.parse_args()
     csv.field_size_limit(16 * 1024 * 1024)
     rows = list(replay(args.manifest))
-    with args.output.open("x", encoding="utf-8-sig", newline="") as target:
-        writer = csv.DictWriter(target, fieldnames=COLUMNS)
-        writer.writeheader()
-        writer.writerows({key: spreadsheet_text(value) for key, value in row.items()} for row in rows)
+    outputs = {args.output.resolve()}
+    if args.summary:
+        outputs.add(args.summary.resolve())
+        if len(outputs) != 2:
+            parser.error("Detail and summary require different output paths.")
+    if args.manifest.resolve() in outputs or (args.baseline and args.baseline.resolve() in outputs):
+        parser.error("An output path cannot also be an input path.")
+    baseline_rows = list(read_rows(args.baseline)) if args.baseline else []
+    if args.summary:
+        summary = list(coverage_summary(rows, baseline_rows))
+        write_csv(args.summary, list(summary[0]), summary, args.replace)
+    write_csv(args.output, COLUMNS, rows, args.replace)
     print(f"{len(rows)} rows across {sum(map(len, SCOPE.values()))} SEA scopes: {args.output}")
 
 

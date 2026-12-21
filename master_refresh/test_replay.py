@@ -3,10 +3,45 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from master_refresh.replay import SCOPE, amazon_screen, replay
+from master_refresh.replay import SCOPE, amazon_screen, coverage_summary, replay
 
 
 class ReplayTest(unittest.TestCase):
+    def test_weekly_intake_recognizes_bestbuy_alias_and_rejects_foreign_rows(self):
+        item = "J36QYTHL6R"
+        legacy_url = "https://www.bestbuy.com/site/-/6673185.p"
+        with TemporaryDirectory() as directory:
+            root = Path(directory)
+            inbox = root / "weekly"
+            inbox.mkdir()
+            manifest = root / "manifest.json"
+            manifest.write_text(json.dumps({
+                "source_manifests": ["weekly/*.json"], "sources": [{
+                    "kind": "retail_row_export", "path": "batch.json", "category": "TV", "retailer": "Bestbuy",
+                }],
+            }), encoding="utf-8")
+            records = [{"item": item, "product_url": legacy_url},
+                       {"item": "1234", "product_url": "https://www.walmart.com/ip/gadget/1234"}]
+            (root / "batch.json").write_text(json.dumps(records), encoding="utf-8")
+            (inbox / "add.json").write_text(json.dumps({"sources": [{
+                "kind": "bestbuy_identity_capture", "path": "../alias.csv", "category": "TV", "retailer": "Bestbuy",
+            }]}), encoding="utf-8")
+            (root / "alias.csv").write_text(
+                "sku,bsin,url\n6673185,J36QYTHL6R,https://www.bestbuy.com/product/tv/J36QYTHL6R/sku/6673185\n",
+                encoding="utf-8",
+            )
+            rows = list(replay(manifest))
+            row, = [row for row in rows if row.get("item")]
+            self.assertEqual(row["item"], item)
+            self.assertEqual(row["reason_code"], "retail_copy_only")
+            self.assertEqual(row["detail_gap"], "no_same_product_detail")
+            self.assertEqual(row["master_gap"], "no_master_row")
+            self.assertFalse(row.get("identity_gap"))
+            summary, = [entry for entry in coverage_summary(rows, rows)
+                        if (entry["category"], entry["retailer"]) == ("TV", "Bestbuy")]
+            self.assertEqual((summary["baseline_holds"], summary["holds"], summary["holds_without_detail"],
+                              summary["holds_without_master"]), (1, 1, 1, 1))
+
     def test_only_same_batch_and_same_product_can_change_master(self):
         batch = "saved-batch"
         item = "5015660303"

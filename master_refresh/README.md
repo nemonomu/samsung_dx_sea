@@ -8,6 +8,16 @@ python -B master_refresh\replay.py --manifest "C:\path\입력_목록.json" --out
 
 출력 경로는 새 CSV 파일이어야 한다. Excel에서 한글을 바로 읽을 수 있도록 UTF-8 BOM으로 저장한다.
 
+## 주간 갱신
+
+```cmd
+python -B -X utf8 master_refresh\replay.py --manifest "C:\path\입력_목록.json" --output "C:\path\SEA_마스터_변경_후보와_보류.csv" --summary "C:\path\SEA_16개_조합_부족_자료.csv" --baseline "C:\path\초기_2,268행_보류_기준본.csv" --replace
+```
+
+Windows 작업 스케줄러 `SEA-Master-Refresh-Weekly`가 매주 월요일 오전 9시(KST)에 이 모드로 실행한다. 컴퓨터나 사용자 세션이 실행 시각에 준비되지 않으면 실행 가능한 상태에서 누락 회차를 처리한다. 배치 스냅샷, 상세 원본, 마스터 사본의 추가 목록은 `주간_입력` 폴더에 JSON으로 둔다. 기본 목록의 `source_manifests` 패턴과 일치하는 파일을 매번 다시 읽는다. 각 추가 목록의 파일 경로는 그 목록 파일의 위치를 기준으로 해석한다.
+
+주간 CSV는 로컬에 추가된 입력을 다시 읽어 갱신한다. 각 CSV는 완성한 뒤 교체한다. `--baseline`은 비교 표의 최초 보류 행 집계를 유지하는 데 쓴다. 원문·마스터·상품 식별의 부족 여부를 행별로 남기므로 같은 보류 행이 여러 부족 건수에 포함될 수 있다.
+
 | 제품군 | 판매처 | 대상 필드 |
 |---|---|---|
 | TV | Amazon, Best Buy, Costco, Walmart | `sku`, `screen_size`, `model_year` |
@@ -24,6 +34,8 @@ python -B master_refresh\replay.py --manifest "C:\path\입력_목록.json" --out
 | `retail_snapshot`, `retail_row_export`, `captured_batch_output` | 배치 CSV, JSON 행 또는 `columns` + `rows`. 배치와 상품 식별에 쓴다. |
 | `master_snapshot` | 마스터 CSV 또는 JSON 사본. 한 판매처의 완전한 단일 파일임을 확인한 경우에만 `complete: true`를 지정한다. |
 | `amazon_diff_log`, `amazon_detail_html` | Amazon TV 운영 로그 `SPEC DIFF`와 저장된 상세 HTML. 상세는 상품 제목, canonical ASIN, 본문 ASIN을 확인한다. |
+| `amazon_detail_capture` | Amazon TV의 독립 PDP 캡처 JSON. 요청 URL·최종 URL·본문 ASIN을 확인하고, `output`의 적재값은 제외한 `spec_rows`에서 모델 번호와 연도를 대조한다. |
+| `bestbuy_identity_capture` | 판매자 목록의 `sku`, `bsin`, `url`이 있는 저장 CSV. URL에 숫자 SKU와 BSIN이 같이 있는 행으로 구형 URL의 상품 번호를 연결한다. |
 | `seller_observation` | 판매자 상세 원본에서 분리해 저장한 필드 관측 JSON. 아래 항목을 사용한다. |
 
 `seller_observation`의 각 행에 `item`, 원래 `product_url`, 관측한 `observed_url`, 같은 옵션이 입증된 경우 `option_match: true`, `batch_id`, 실제 확인한 제원 필드와 판매자 원문 `source_quote`를 함께 넣는다. 배치 ID는 관측의 실제 배치를 기록한다. 기존 적재값을 이 형식에 옮기면 원문을 잃으므로 적재 자료는 위의 배치 입력으로만 연결한다.
