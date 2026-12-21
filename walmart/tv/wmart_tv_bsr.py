@@ -41,6 +41,7 @@ from common.setup import setup_environment
 setup_environment(__file__)
 
 from common.walmart_base import WalmartBaseCrawler
+from walmart.tv.listing_quota import BSR_TARGET, last_page, page_signature
 from walmart.tv.wmart_tv_render import WalmartTVBrowserRenderer
 from walmart.tv.wmart_tv_next_data import (
     WalmartNextDataClient,
@@ -81,8 +82,8 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
         self.page = None
 
         self.test_count = 1  # 테스트 모드
-        self.max_products = 100  # 운영 모드
-        self.max_pages = 10  # 최대 페이지 수
+        self.max_products = BSR_TARGET
+        self._last_page = None
         self.current_rank = 0
 
         # 캐시 기반 중복 관리 (item 기준)
@@ -116,9 +117,12 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
             total_update = 0
             target_products = self.test_count if self.test_mode else self.max_products
             self.current_rank = 0
+            self.saved_items.clear()
             page_num = 1
+            seen_pages = set()
 
-            while (total_insert + total_update) < target_products and page_num <= self.max_pages:
+            while (total_insert + total_update) < target_products:
+                self._last_page = None
                 products = self.crawl_page(page_num)
 
                 if not products and self.next_data_client.renderer is None:
@@ -133,17 +137,20 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
                         if products:
                             break
 
-                if not products:
-                    print(f"[ERROR] No products found at page {page_num}")
+                signature = page_signature(products or [])
+                if not signature or signature in seen_pages or (
+                        self._last_page is not None and page_num > self._last_page):
+                    print(f"[ERROR] Missing, repeated or out-of-range listing page {page_num}")
                     if not (total_insert or total_update):
                         return False
                     break
                 else:
+                    seen_pages.add(signature)
                     result = self.save_products(products)
                     total_insert += result['insert']
                     total_update += result['update']
 
-                    if (total_insert + total_update) >= target_products:
+                    if (total_insert + total_update) >= target_products or page_num == self._last_page:
                         break
 
                 wait_range = (8, 12) if self._last_listing_source == 'browser' else (0.5, 1.5)
@@ -153,8 +160,8 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
             print(f"[LISTING SAVE RESULT] Page: {page_num}, Update: {total_update}, Insert: {total_insert}, batch_id: {self.batch_id}")
             if (total_insert + total_update) < target_products:
                 print(f"[INCOMPLETE] Listing quota: saved={total_insert + total_update} target={target_products}")
-                self.stats['quota_met'] = False
-            return True
+            self.stats['quota_met'] = (total_insert + total_update) == target_products
+            return self.stats['quota_met']
 
         except Exception as e:
             print(f"[ERROR] Crawler failed: {e}")
@@ -280,6 +287,7 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
             print(f"[NEXT_DATA] Page {page_number}: 0 products parsed, browser fallback")
             return None
 
+        self._last_page = last_page(next_data)
         self._last_listing_source = result.get('source') or 'next_data'
         print(f"[NEXT_DATA] Page {page_number}: {len(products)} products parsed via {self._last_listing_source}")
         return products
@@ -343,6 +351,7 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
             self.handle_captcha()
 
             next_data = extract_next_data(self.page.html)
+            self._last_page = last_page(next_data)
             if not listing_page_matches(next_data, page_number, self.page.url):
                 raise RuntimeError(f"Page {page_number}: browser returned a different listing page")
             actual_zip = response_zip(next_data)
@@ -411,7 +420,11 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
         products_to_insert = []
         extracted_logs = []
 
+        target = self.test_count if self.test_mode else self.max_products
         for idx, product in enumerate(products):
+            if self.current_rank >= target:
+                self.stats['skipped_by_target'] += len(products) - idx
+                break
             
             retailer_sku_name = product.get('retailer_sku_name') or ''
 
@@ -425,7 +438,8 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
             item = self.extract_item(product_url)
 
             # 이미 수집한 item → 스킵 (페이지 간 중복)
-            if item and item in self.saved_items:
+            key = item or product_url
+            if key in self.saved_items:
                 print(f"[SKIP] 중복 item: item={item}, name={retailer_sku_name if retailer_sku_name else 'N/A'}")
                 self.stats['duplicates'] += 1
                 continue
@@ -437,8 +451,7 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
                 self.stats['preowned_filtered'] += 1
                 continue
 
-            if item:
-                self.saved_items.add(item)
+            self.saved_items.add(key)
 
             # is_product=FALSE 체크 (비제품 제외)
             if self.is_product_excluded(item):
@@ -447,11 +460,7 @@ class WalmartTVBSRCrawler(WalmartBaseCrawler):
                 continue
 
             # bsr_rank 즉시 할당 (target 초과 시 중단)
-            target = self.test_count if self.test_mode else self.max_products
             self.current_rank += 1
-            if self.current_rank > target:
-                self.stats['skipped_by_target'] += len(products) - idx
-                break
             product['bsr_rank'] = self.current_rank
 
             # 추출 결과 로그 버퍼링 (SKIP 로그 다음에 일괄 출력)

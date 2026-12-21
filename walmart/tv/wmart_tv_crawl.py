@@ -12,8 +12,8 @@ STEP 3. Detail - 수집된 모든 제품의 상세 페이지 크롤링
 주요 특징
 ================================================================================
 - 동일한 batch_id로 전체 파이프라인 실행
-- 각 크롤러 실패 시에도 다음 단계 계속 진행
-- --resume-from 옵션으로 특정 단계부터 재개 가능
+- MAIN 300건, BSR 100건과 순위를 DB에서 검증한 뒤 상세 수집
+- 기존 배치는 목록을 변경하지 않고 미저장 상세만 재개
 
 ================================================================================
 사용법
@@ -21,9 +21,8 @@ STEP 3. Detail - 수집된 모든 제품의 상세 페이지 크롤링
 # 처음부터 실행
 python wmart_tv_crawl.py
 
-# 특정 단계부터 재시작
+# 목록이 완성된 배치의 상세 재개
 python wmart_tv_crawl.py --resume-from detail --batch-id w_20250123_143045
-python wmart_tv_crawl.py --resume-from bsr --batch-id w_20250123_143045
 
 ================================================================================
 저장 테이블
@@ -59,6 +58,7 @@ if _project_root not in sys.path:
 from common.setup import setup_environment
 setup_environment(__file__)
 
+from walmart.tv.listing_quota import MAIN_TARGET, BSR_TARGET, check_listings
 from walmart.tv.wmart_tv_main import WalmartTVMainCrawler
 from walmart.tv.wmart_tv_bsr import WalmartTVBSRCrawler
 from walmart.tv.wmart_tv_dt import WalmartTVDetailCrawler
@@ -308,7 +308,7 @@ class WalmartTVIntegratedCrawler:
     def __init__(self, resume_from=None, batch_id=None):
         """
         Args:
-            resume_from: 재시작 단계 ('main'/'bsr'/'detail'/None)
+            resume_from: 호환용 재개 옵션. 기존 배치는 상세만 재개
             batch_id: 재시작 시 사용할 배치 ID
         """
         self.account_name = 'Walmart'
@@ -325,7 +325,10 @@ class WalmartTVIntegratedCrawler:
         self.start_time_kst = datetime.now(self.korea_tz)
         self.start_time_server = datetime.now()
 
-        # batch_id 생성 또는 재사용
+        # Any explicit batch ID is read-only for listings, including legacy resume options.
+        resuming = bool(self.batch_id or self.resume_from)
+        if resuming and not self.batch_id:
+            return False
         if not self.batch_id:
             self.batch_id = self.base_crawler.generate_batch_id(self.account_name)
 
@@ -349,12 +352,14 @@ class WalmartTVIntegratedCrawler:
             setup_zip=False, retry_once=True, summarize_location=True, capture_similar=True,
         )
         batch_status = 'failed'
-        receipt = tv_collection_receipt('Walmart', self.batch_id, resumed=bool(self.resume_from))
+        receipt = tv_collection_receipt('Walmart', self.batch_id, resumed=resuming)
+        listing_error = None
+        check = None
 
         try:
             # 결과: {'stage': {'success': bool, 'duration': float}} 형태로 저장
             # STEP 1: Main
-            if not self.resume_from or self.resume_from == 'main':
+            if not resuming:
                 print(f"\n[STEP 1/3] Main Crawler...")
                 print(f"[STAGE START] stage=main at={datetime.now(self.korea_tz).isoformat(timespec='seconds')}")
                 stage_start = time.monotonic()
@@ -364,7 +369,7 @@ class WalmartTVIntegratedCrawler:
                     success = main_crawler.run()
                     crawl_results['main'] = {
                         'success': success,
-                        'partial': success and main_crawler.stats.get('quota_met') is False,
+                        'partial': main_crawler.stats.get('quota_met') is False,
                         'duration': time.monotonic() - stage_start,
                         'records': main_crawler.stats.get('saved', 0),
                         'stats': dict(main_crawler.stats),
@@ -382,13 +387,8 @@ class WalmartTVIntegratedCrawler:
             else:
                 crawl_results['main'] = 'skipped'
 
-            main_ok = (
-                crawl_results['main'] == 'skipped'
-                or (isinstance(crawl_results['main'], dict) and crawl_results['main'].get('success'))
-            )
-
             # STEP 2: BSR
-            if (not self.resume_from or self.resume_from in ['main', 'bsr']) and main_ok:
+            if not resuming:
                 print(f"\n[STEP 2/3] BSR Crawler...")
                 print(f"[STAGE START] stage=bsr at={datetime.now(self.korea_tz).isoformat(timespec='seconds')}")
                 stage_start = time.monotonic()
@@ -398,7 +398,7 @@ class WalmartTVIntegratedCrawler:
                     success = bsr_crawler.run()
                     crawl_results['bsr'] = {
                         'success': success,
-                        'partial': success and bsr_crawler.stats.get('quota_met') is False,
+                        'partial': bsr_crawler.stats.get('quota_met') is False,
                         'duration': time.monotonic() - stage_start,
                         'records': bsr_crawler.stats.get('updated', 0) + bsr_crawler.stats.get('inserted', 0),
                         'stats': dict(bsr_crawler.stats),
@@ -414,17 +414,18 @@ class WalmartTVIntegratedCrawler:
                     f"at={datetime.now(self.korea_tz).isoformat(timespec='seconds')}"
                 )
             else:
-                if not main_ok:
-                    print(f"\n[STEP 2/3] BSR Crawler - Main 실패로 SKIP")
                 crawl_results['bsr'] = 'skipped'
 
-            bsr_ok = (
-                crawl_results['bsr'] == 'skipped'
-                or (isinstance(crawl_results['bsr'], dict) and crawl_results['bsr'].get('success'))
+            check = check_listings(self.batch_id)
+            if resuming:
+                print('[RESUME] Existing listings are read-only. Checking eligibility for details.')
+            stages_ok = resuming or all(
+                crawl_results[kind].get('success') and not crawl_results[kind].get('partial')
+                and crawl_results[kind].get('records') == target
+                for kind, target in (('main', MAIN_TARGET), ('bsr', BSR_TARGET))
             )
-
             # STEP 3: Detail
-            if main_ok and bsr_ok:
+            if stages_ok and check.valid:
                 print(f"\n[STEP 3/3] Detail Crawler...")
                 print(f"[STAGE START] stage=detail at={datetime.now(self.korea_tz).isoformat(timespec='seconds')}")
                 stage_start = time.monotonic()
@@ -456,11 +457,11 @@ class WalmartTVIntegratedCrawler:
                     f"at={datetime.now(self.korea_tz).isoformat(timespec='seconds')}"
                 )
             else:
-                if not main_ok:
-                    print(f"\n[STEP 3/3] Detail Crawler - Main 실패로 SKIP")
-                elif not bsr_ok:
-                    print(f"\n[STEP 3/3] Detail Crawler - BSR 실패로 SKIP")
+                listing_error = (f'Listing check failed: MAIN {check.main}/{MAIN_TARGET}, '
+                                 f'BSR {check.bsr}/{BSR_TARGET}. Detail and recovery blocked.')
+                print(f'[DETAIL SKIP] {listing_error}')
                 crawl_results['detail'] = 'skipped'
+                detail_report = {'main_records': check.main, 'bsr_records': check.bsr}
 
             # 결과 출력
             self.end_time = datetime.now()
@@ -489,6 +490,7 @@ class WalmartTVIntegratedCrawler:
                 log_file=log_file,
                 elapsed=elapsed,
                 failed_stages=failed_stages,
+                error_message=listing_error,
             )
             subject = '[USA] WMART TV crawling report'
             if severity == 'sos':
@@ -497,6 +499,10 @@ class WalmartTVIntegratedCrawler:
                 subject = 'WARNING ' + subject
             send_walmart_tv_email_report(subject, body)
 
+            if listing_error:
+                if check.main or check.bsr:
+                    batch_status = 'partial'
+                return False
             if failed_stages:
                 return False
             batch_status = 'partial' if any(
@@ -550,12 +556,13 @@ class WalmartTVIntegratedCrawler:
             try:
                 from walmart.tv.walmart_tv_telegram import send
                 stages = {
-                    kind: {'saved': crawl_results[kind].get('records', 0)}
-                    for kind in ('main', 'bsr') if isinstance(crawl_results[kind], dict)
-                }
+                    kind: {'saved': getattr(check, kind), 'target': target}
+                    for kind, target in (('main', MAIN_TARGET), ('bsr', BSR_TARGET))
+                } if check is not None else {}
                 alert = {
                     'state': 'complete' if batch_status == 'ok' else batch_status,
                     'batch_id': self.batch_id, 'stages': stages,
+                    'errors': [{'stage': 'listing', 'error': listing_error}] if listing_error else [],
                     'pending_details': max(0, (detail.get('target_records') or 0) - (detail.get('saved_records') or 0)),
                 }
                 print(f'[TELEGRAM] {send(alert, log_file)}', flush=True)

@@ -10,6 +10,10 @@ from walmart.tv.wmart_tv_save_recovery import RECOVERY_ROOT
 
 
 def replay_batch(batch_id, test_mode=False, directory=None, factory=None):
+    if not test_mode:
+        from walmart.tv.listing_quota import check_listings
+        if not check_listings(batch_id).valid:
+            return False
     directory = RECOVERY_ROOT if directory is None else directory
     if factory is None:
         # Import only on execution; no production config is read during test discovery.

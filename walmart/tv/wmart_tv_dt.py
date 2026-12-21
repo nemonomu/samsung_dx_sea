@@ -46,6 +46,7 @@ from common.setup import setup_environment
 setup_environment(__file__)
 
 from common.walmart_base import WalmartBaseCrawler
+from walmart.tv.listing_quota import check_listings
 from common.tv_rating_evidence import TVRatingEvidence, walmart_observation
 from walmart.tv.wmart_tv_next_data import (
     SKU_POPULARITY_BADGE_VALUES,
@@ -644,6 +645,10 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
 
         # 2. DB 연결
         if not self.connect_db():
+            return False
+
+        # Also covers standalone detail updates outside the integrated runners.
+        if not self.test_mode and not check_listings(self.batch_id, self.db_conn).valid:
             return False
 
         # 3. NextData HTTP client ready.
