@@ -74,12 +74,13 @@ try:
     crawler.recover_amazon_pages.side_effect = lambda continue_handler: AmazonBaseCrawler.recover_amazon_pages(
         crawler, continue_handler=continue_handler)
     crawler.batch_id = 'fixture'
+    crawler.extract_item.return_value = ASIN
     crawler._first_detail_html_saved = True
     crawler.should_take_capture.return_value = False
     crawler.get_tv_specs_from_mst.return_value = (None, None, None)
     crawler.extract_tv_sku.return_value = (None, None)
     crawler.extract_sku.return_value = (None, None, None)
-    crawler.extract_screen_size.return_value = (None, None)
+    crawler.extract_screen_size.return_value = (None, None, 'no_screen_size')
     crawler.extract_model_year.return_value = None
     crawler.extract_reviews_with_retry.return_value = (None, 0, False)
     crawler.safe_extract_chain.side_effect = lambda tree, field: (

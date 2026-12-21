@@ -22,6 +22,7 @@ class PdpBodyPriceTests(unittest.TestCase):
         crawler.capture_base_dir = 'test-captures'
         crawler.batch_id = 'test'
         crawler.page.url = url
+        crawler.extract_item.return_value = asin
         crawler.page.html = '<main><input id="ASIN" name="ASIN" value="B0FV57TPWT"></main>'
         def run_js(script, *args):
             if 'document.querySelectorAll(\'button\')' in script:
@@ -40,7 +41,7 @@ class PdpBodyPriceTests(unittest.TestCase):
             lambda tree, section: (page_sku, 'Model Number') if tree is not None else (None, None)
         )
         crawler.extract_sku.side_effect = amazon_tv_dt.AmazonBaseCrawler.extract_sku.__get__(crawler)
-        crawler.extract_screen_size.return_value = (page_size, 'Details' if page_size else None)
+        crawler.extract_screen_size.return_value = (page_size, 'Details' if page_size else None, 'screen_size')
         crawler.extract_model_year.return_value = page_year
         crawler.extract_reviews_with_retry.return_value = (None, 0, False)
         crawler.resolve_hidden_price_from_cart.side_effect = (
@@ -75,11 +76,14 @@ class PdpBodyPriceTests(unittest.TestCase):
 
     def test_selected_screen_size_precedes_other_sizes(self):
         crawler = amazon_tv_dt.AmazonTVDetailCrawler.__new__(amazon_tv_dt.AmazonTVDetailCrawler)
-        crawler.safe_extract_chain = Mock(return_value='85 inches')
-        tree = html.fromstring('<span id="inline-twister-expanded-dimension-text-size_name">50 Inches</span>')
-        self.assertEqual(crawler.extract_screen_size('Samsung M70H TV Bundle (50)', tree),
-                         ('50 inches', '선택 옵션'))
-        crawler.safe_extract_chain.assert_not_called()
+        title = 'Samsung M70H TV Bundle (50)'
+        tree = html.fromstring(
+            f'<main><h1 id="productTitle">{title}</h1>'
+            '<span id="inline-twister-expanded-dimension-text-size_name">50 Inches</span>'
+            '<table><tr><th>Screen Size</th><td>85 inches</td></tr></table></main>'
+        )
+        result = crawler.extract_screen_size(title, tree, requested_asin='B0HF1XFJKR', landing_asin='B0HF1XFJKR')
+        self.assertEqual(result, ('50 inches', 'OPTION_TITLE', 'option_spec_conflict'))
 
     def test_javascript_error_continues_cart_specs_and_reviews(self):
         price, cart = self.crawl(None, RuntimeError('JavaScript evaluation failed'), '$89.99')
