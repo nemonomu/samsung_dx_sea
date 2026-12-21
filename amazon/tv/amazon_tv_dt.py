@@ -1293,19 +1293,26 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             if capture_allowed:
                 self.take_capture(item, 2)
 
-            # 마스터 테이블에서 기존 TV 스펙 조회
-            mst_screen_size, mst_sku, mst_model_year = self.get_tv_specs_from_mst(item)
-
-            sku, sku_source, page_sku = self.extract_sku(tree, mst_sku, found_section, self.product_type)
+            page_sku, sku_source = self.extract_tv_sku(tree, found_section)
             page_model_year = self.extract_model_year(tree)
-            model_year = mst_model_year or page_model_year
-            model_year_source = "MST" if mst_model_year else ("Details" if page_model_year else None)
-
-            screen_size, spec_source, page_screen_size = self.extract_screen_size(
+            page_screen_size, spec_source = self.extract_screen_size(
                 product.get('retailer_sku_name'),
                 tree,
-                mst_screen_size,
             )
+
+            mst_screen_size = mst_sku = mst_model_year = None
+            if not (page_sku and page_model_year and page_screen_size):
+                mst_screen_size, mst_sku, mst_model_year = self.get_tv_specs_from_mst(item)
+
+            sku = page_sku
+            if not sku:
+                sku, sku_source, _ = self.extract_sku(None, mst_sku, product_type=self.product_type)
+
+            model_year = page_model_year or mst_model_year
+            model_year_source = "Details" if page_model_year else ("MST" if mst_model_year else None)
+            screen_size = page_screen_size or mst_screen_size
+            if not page_screen_size and mst_screen_size:
+                spec_source = "MST"
 
             # ========== 3단계: 리뷰 관련 필드 ==========
             self.move_to_review_section(has_review_link)
@@ -1370,25 +1377,11 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 'screen_size': screen_size,
                 'summarized_review_content': summarized_review_content,
                 'detailed_review_content': detailed_review_content,
+                '_retailer_tv_specs': (page_sku, page_screen_size, page_model_year),
             })
 
             if column_rating:
                 combined_data["_column_rating_observation"] = column_rating
-
-            # 마스터 vs 이번 상세 크롤링 결과 비교 — 다르면 누적 (run() 끝에 일괄 출력)
-            has_sku_diff = mst_sku and page_sku and mst_sku != page_sku
-            has_screen_size_diff = mst_screen_size and page_screen_size and mst_screen_size != page_screen_size
-            has_model_year_diff = mst_model_year and page_model_year and mst_model_year != page_model_year
-            if has_sku_diff or has_screen_size_diff or has_model_year_diff:
-                self.spec_diffs.append({
-                    'item': item,
-                    'mst_sku': mst_sku,
-                    'page_sku': page_sku,
-                    'mst_screen_size': mst_screen_size,
-                    'screen_size': page_screen_size,
-                    'mst_model_year': mst_model_year,
-                    'page_model_year': page_model_year,
-                })
 
             # ──── 결과 요약 (트리 구조) ────
             print(f"\n──── 결과 요약 ────")
@@ -1469,7 +1462,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
 
             # 기존 데이터 조회
             cursor.execute("""
-                SELECT sku, screen_size, model_year FROM tv_item_mst
+                SELECT sku, screen_size, model_year, is_product FROM tv_item_mst
                 WHERE item = %s AND account_name = %s
             """, (item, self.account_name))
 
@@ -1485,7 +1478,20 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 print(f"  → DB: ITEM_MST INSERT")
             else:
                 # 기존 값이 없는 필드만 업데이트
-                existing_sku, existing_screen_size, existing_model_year = row
+                existing_sku, existing_screen_size, existing_model_year, is_product = row
+                page_specs = product.get('_retailer_tv_specs')
+                if is_product and page_specs:
+                    master_specs = (existing_sku, existing_screen_size, existing_model_year)
+                    if any(old and observed and old != observed for old, observed in zip(master_specs, page_specs)):
+                        self.spec_diffs.append({
+                            'item': item,
+                            'mst_sku': existing_sku,
+                            'page_sku': page_specs[0],
+                            'mst_screen_size': existing_screen_size,
+                            'screen_size': page_specs[1],
+                            'mst_model_year': existing_model_year,
+                            'page_model_year': page_specs[2],
+                        })
                 updates = []
                 params = []
                 existing_sku_value = str(existing_sku).strip() if existing_sku else ''
@@ -1661,10 +1667,17 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
 
         return None
 
-    def extract_screen_size(self, retailer_sku_name, tree, mst_screen_size):
-        """screen_size 최종값 결정. MST 값이 있으면 우선 사용하고, 없을 때만 페이지 추출값을 사용한다."""
-        page_screen_size = None
-        page_source = None
+    def extract_screen_size(self, retailer_sku_name, tree):
+        """Amazon 선택 옵션, 상품명, 상세 제원 순으로 화면 크기를 추출한다."""
+        if tree is not None:
+            selected_size = tree.xpath('string(//*[@id="inline-twister-expanded-dimension-text-size_name"])')
+            screen_size = self.extract_screen_size_by_regex(
+                selected_size,
+                r'^\s*(\d+(?:\.\d+)?)\s*inch(?:es)?\s*$',
+                '선택 옵션',
+            )
+            if screen_size:
+                return screen_size, "선택 옵션"
 
         if retailer_sku_name:
             screen_size = self.extract_screen_size_by_regex(
@@ -1673,10 +1686,9 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                 'retailer_sku_name',
             )
             if screen_size:
-                page_screen_size = screen_size
-                page_source = "제품명"
+                return screen_size, "제품명"
 
-        if not page_screen_size and tree is not None:
+        if tree is not None:
             screen_size = self.safe_extract_chain(tree, 'screen_size')
             if screen_size:
                 screen_size = self.extract_screen_size_by_regex(
@@ -1685,15 +1697,9 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
                     'XPath',
                 )
                 if screen_size:
-                    page_screen_size = screen_size
-                    page_source = "Details"
+                    return screen_size, "Details"
 
-        if mst_screen_size:
-            return mst_screen_size, "MST", page_screen_size
-        if page_screen_size:
-            return page_screen_size, page_source, page_screen_size
-
-        return None, None, None
+        return None, None
 
     def extract_screen_size_by_regex(self, text, pattern, source):
         """정규식으로 screen_size 숫자를 추출해 'N inches'로 반환한다."""

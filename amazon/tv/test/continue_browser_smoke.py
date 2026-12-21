@@ -77,8 +77,10 @@ try:
     crawler._first_detail_html_saved = True
     crawler.should_take_capture.return_value = False
     crawler.get_tv_specs_from_mst.return_value = (None, None, None)
+    crawler.extract_tv_sku.return_value = (None, None)
     crawler.extract_sku.return_value = (None, None, None)
-    crawler.extract_screen_size.return_value = (None, None, None)
+    crawler.extract_screen_size.return_value = (None, None)
+    crawler.extract_model_year.return_value = None
     crawler.extract_reviews_with_retry.return_value = (None, 0, False)
     crawler.safe_extract_chain.side_effect = lambda tree, field: (
         tree.xpath('string(//*[@id="price"])') if field == 'final_sku_price' else None)

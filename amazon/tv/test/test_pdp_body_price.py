@@ -4,13 +4,21 @@ from unittest.mock import Mock, patch
 from amazon.tv import amazon_tv_dt
 from amazon.tv.amazon_tv_cart_price import CartPriceParseError
 from DrissionPage.errors import ContextLostError, PageDisconnectedError
+from lxml import html
 
 
 class PdpBodyPriceTests(unittest.TestCase):
     def crawl(self, xpath_price, body_prices, cart_price):
+        result, crawler = self.crawl_detail(xpath_price, body_prices, cart_price)
+        crawler.extract_tv_sku.assert_called()
+        crawler.extract_reviews_with_retry.assert_called_once()
+        return result['final_sku_price'], crawler.resolve_hidden_price_from_cart
+
+    def crawl_detail(self, xpath_price, body_prices, cart_price, *,
+                     page_specs=(None, None, None), master_specs=(None, None, None)):
         asin = 'B0FV57TPWT'
         url = f'https://www.amazon.com/dp/{asin}'
-        crawler = Mock(xpaths={})
+        crawler = Mock(xpaths={}, product_type='TV')
         crawler.capture_base_dir = 'test-captures'
         crawler.batch_id = 'test'
         crawler.page.url = url
@@ -26,9 +34,14 @@ class PdpBodyPriceTests(unittest.TestCase):
         crawler.page.run_js.side_effect = run_js
         crawler.should_take_capture.return_value = False
         crawler.extract_final_sku_price.return_value = xpath_price
-        crawler.get_tv_specs_from_mst.return_value = (None, None, None)
-        crawler.extract_sku.return_value = (None, None, None)
-        crawler.extract_screen_size.return_value = (None, None, None)
+        crawler.get_tv_specs_from_mst.return_value = master_specs
+        page_size, page_sku, page_year = page_specs
+        crawler.extract_tv_sku.side_effect = (
+            lambda tree, section: (page_sku, 'Model Number') if tree is not None else (None, None)
+        )
+        crawler.extract_sku.side_effect = amazon_tv_dt.AmazonBaseCrawler.extract_sku.__get__(crawler)
+        crawler.extract_screen_size.return_value = (page_size, 'Details' if page_size else None)
+        crawler.extract_model_year.return_value = page_year
         crawler.extract_reviews_with_retry.return_value = (None, 0, False)
         crawler.resolve_hidden_price_from_cart.side_effect = (
             cart_price if isinstance(cart_price, Exception)
@@ -38,9 +51,35 @@ class PdpBodyPriceTests(unittest.TestCase):
             result = amazon_tv_dt.AmazonTVDetailCrawler.crawl_detail(
                 crawler, {'item': asin, 'product_url': url}
             )
-        crawler.extract_sku.assert_called_once()
-        crawler.extract_reviews_with_retry.assert_called_once()
-        return result['final_sku_price'], crawler.resolve_hidden_price_from_cart
+        return result, crawler
+
+    def test_complete_retailer_specs_skip_master_lookup(self):
+        result, crawler = self.crawl_detail(
+            '$89.99', None, None,
+            page_specs=('40 inches', 'RETAILER-MODEL', '2026'),
+            master_specs=('23.8 inches', 'OLD-MODEL', '2025'),
+        )
+        crawler.get_tv_specs_from_mst.assert_not_called()
+        self.assertEqual((result['screen_size'], result['sku'], result['model_year']),
+                         ('40 inches', 'RETAILER-MODEL', '2026'))
+
+    def test_master_only_fills_missing_retailer_fields(self):
+        result, crawler = self.crawl_detail(
+            '$89.99', None, None,
+            page_specs=('40 inches', None, '2026'),
+            master_specs=('23.8 inches', 'OLD-MODEL', '2025'),
+        )
+        crawler.get_tv_specs_from_mst.assert_called_once_with('B0FV57TPWT')
+        self.assertEqual((result['screen_size'], result['sku'], result['model_year']),
+                         ('40 inches', 'OLD-MODEL', '2026'))
+
+    def test_selected_screen_size_precedes_other_sizes(self):
+        crawler = amazon_tv_dt.AmazonTVDetailCrawler.__new__(amazon_tv_dt.AmazonTVDetailCrawler)
+        crawler.safe_extract_chain = Mock(return_value='85 inches')
+        tree = html.fromstring('<span id="inline-twister-expanded-dimension-text-size_name">50 Inches</span>')
+        self.assertEqual(crawler.extract_screen_size('Samsung M70H TV Bundle (50)', tree),
+                         ('50 inches', '선택 옵션'))
+        crawler.safe_extract_chain.assert_not_called()
 
     def test_javascript_error_continues_cart_specs_and_reviews(self):
         price, cart = self.crawl(None, RuntimeError('JavaScript evaluation failed'), '$89.99')
