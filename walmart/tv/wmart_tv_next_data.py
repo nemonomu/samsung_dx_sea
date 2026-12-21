@@ -1137,11 +1137,11 @@ def _find_text_containing(texts, *needles):
 AVAILABILITY_BADGE_SPECS = {
     "pick_up_availability": {
         "mem_id": "L1051",
-        "labels": ("Free pickup as soon as", "Free pickup"),
+        "labels": ("Free pickup as soon as", "Pickup as soon as", "Free pickup"),
     },
     "fastest_delivery": {
         "mem_id": "L1053",
-        "labels": ("Free shipping, arrives", "Free shipping"),
+        "labels": ("Free shipping, arrives", "Shipping, arrives", "Free shipping"),
     },
     "delivery_availability": {
         "mem_id": "L1052",
