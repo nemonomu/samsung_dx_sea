@@ -27,11 +27,11 @@ class ChainedTransport:
         client.request_counts = self.control.request_counts
         return client
 
-    def request_primary(self, url, accept, max_attempts=3):
+    def request_primary(self, url, accept, max_attempts=3, *, expected_recovery_sku=None):
         with self._request_lock:
-            return self._request_primary(url, accept, max_attempts)
+            return self._request_primary(url, accept, max_attempts, expected_recovery_sku)
 
-    def _request_primary(self, url, accept, max_attempts):
+    def _request_primary(self, url, accept, max_attempts, expected_recovery_sku):
         if self.backup_only:
             raise RuntimeError('primary routes disabled during ZenRows recovery')
         attempts = []
@@ -40,7 +40,8 @@ class ChainedTransport:
             try:
                 if route not in self.clients:
                     self.clients[route] = LabTransport(route)
-                result = self._prepare(self.clients[route]).request_primary(url, accept, max_attempts=1)
+                result = self._prepare(self.clients[route]).request_primary(
+                    url, accept, max_attempts=1, expected_recovery_sku=expected_recovery_sku)
             except Exception as exc:
                 attempt = {'route': route, 'valid': False, 'error': type(exc).__name__}
                 attempts.append(attempt)

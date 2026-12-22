@@ -1788,6 +1788,12 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             return (not requested_item or str(item) == str(requested_item)
                     or self.redirect_product_names_match(product.get('retailer_sku_name'), detail.get('name')))
 
+        from walmart.tv.lab_next_data import WalmartLabClient
+        recovery_options = {}
+        if isinstance(client, WalmartLabClient):
+            expected_sku, _ = self.extract_sku_by_brand(product.get('retailer_sku_name'), product_url)
+            recovery_options['expected_recovery_sku'] = expected_sku
+
         for url in candidate_urls:
             result = client.fetch_next_data(
                 url,
@@ -1795,6 +1801,7 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                 use_zenrows=True,
                 js_render_fallback=True,
                 accept_response=accept_detail,
+                **recovery_options,
             )
             if log:
                 self._log_next_data_attempts('detail', requested_item, None, result)
@@ -2263,7 +2270,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
                 except Exception:
                     pass
 
-    def extract_sku_by_brand(self, retailer_sku_name, product_url):
+    @staticmethod
+    def extract_sku_by_brand(retailer_sku_name, product_url):
         """브랜드별 정규식으로 SKU 추출 (1차 retailer_sku_name → 2차 product_url)
 
         WALMART_TV_BRAND_SKU_PATTERNS에 정의된 브랜드별 패턴 사용:
@@ -2378,7 +2386,8 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             print(f"  [WARNING] extract_model_year failed: {e}")
             return None
 
-    def extract_screen_size_by_regex(self, text, pattern, label):
+    @staticmethod
+    def extract_screen_size_by_regex(text, pattern, label):
         """텍스트에서 screen_size 숫자를 추출해 'N inches' 형식으로 정규화한다."""
         if not text:
             return None
@@ -2435,6 +2444,33 @@ class WalmartTVDetailCrawler(WalmartBaseCrawler):
             spec_source = "마스터"
 
         return screen_size, spec_source, name_screen_size, page_screen_size
+
+    @classmethod
+    def recovery_detail_error(cls, url, final_url, next_data, html, expected_sku=None):
+        detail = parse_detail_product(next_data, html_text=html)
+        item = item_id_from_url(url)
+        if not item or item_id_from_url(final_url) != item or detail['item'] != item:
+            return 'product_id_mismatch'
+        name = detail['retailer_sku_name']
+        if not name:
+            return 'product_name_missing'
+        title_sku, _ = cls.extract_sku_by_brand(name, final_url)
+        page_sku = detail['sku']
+        sku = title_sku or page_sku
+        if not sku:
+            return 'sku_missing'
+        if expected_sku and sku.strip().casefold() != expected_sku.strip().casefold():
+            return 'sku_mismatch'
+        if title_sku and page_sku and title_sku.strip().casefold() != page_sku.strip().casefold():
+            return 'sku_source_mismatch'
+        if not cls._has_required_price(detail['final_sku_price']):
+            return 'current_price_missing'
+        screen_size = cls.extract_screen_size_by_regex(
+            name, r'(\d+\.?\d*)(?:[\s-]*inch(?:es)?|["“”″])', 'extract_screen_size_name')
+        if not screen_size and not cls.extract_screen_size_by_regex(
+                detail['screen_size'], r'([\d.]+)', 'extract_screen_size_spec'):
+            return 'screen_size_missing'
+        return None
 
 
 def main():

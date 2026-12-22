@@ -135,8 +135,7 @@ class LabTransport:
                     state['requested_url'] = url
                     return result
                 except Exception:
-                    state['client'] = None
-                    state['requested_url'] = None
+                    close()
                     raise
             def snapshot(timeout=90):
                 if state['client'] is None:
@@ -144,8 +143,7 @@ class LabTransport:
                 try:
                     return state['client'].snapshot(timeout)
                 except Exception:
-                    state['client'] = None
-                    state['requested_url'] = None
+                    close()
                     raise
             def close():
                 if state['client'] is not None:
@@ -159,7 +157,7 @@ class LabTransport:
             raise ValueError('unknown transport')
         self.backup = WalmartNextDataClient(direct_enabled=False)
 
-    def _check_verification(self, url, response, purpose):
+    def _check_verification(self, url, response, purpose, *, accept=None, expected_sku=None):
         _, final, body = response[:3]
         if not is_verification_page(body, final):
             return response, None
@@ -180,7 +178,7 @@ class LabTransport:
                     try:
                         capture_error = self._selenium_state['client'].verification_screenshot(final, path)
                     except Exception:
-                        self._selenium_state.update(client=None, requested_url=None)
+                        self._close()
                         raise
                     if not capture_error and not path.is_file():
                         capture_error = 'screenshot_missing'
@@ -195,7 +193,7 @@ class LabTransport:
             if not self.manual_verification:
                 return response, outcome
 
-            print(f'[WALMART VERIFICATION] {incident} Open the current Chrome tab and verify manually. '
+            print(f'[WALMART VERIFICATION] {incident} Open the Walmart TV Chrome tab and verify manually. '
                   f'Waiting up to {MANUAL_VERIFICATION_TIMEOUT} seconds. '
                   f'Target: {info["requested_url"]}', flush=True)
             deadline = time.monotonic() + MANUAL_VERIFICATION_TIMEOUT
@@ -208,10 +206,22 @@ class LabTransport:
                     break
                 _, candidate_url, candidate_body = candidate[:3]
                 if (candidate_url and not is_blocked_html(candidate_body, candidate_url)
-                        and not is_verification_page(candidate_body, candidate_url)
-                        and extract_next_data(candidate_body)):
-                    outcome = 'cleared'
-                    return candidate, outcome
+                        and not is_verification_page(candidate_body, candidate_url)):
+                    data = extract_next_data(candidate_body)
+                    if data:
+                        rejection = None
+                        if urlparse(url).path.startswith('/ip/'):
+                            from walmart.tv.wmart_tv_dt import WalmartTVDetailCrawler
+                            rejection = WalmartTVDetailCrawler.recovery_detail_error(
+                                url, candidate_url, data, candidate_body, expected_sku)
+                        if not rejection and accept is not None and not accept(data, candidate_url):
+                            rejection = 'existing_validation_rejected'
+                        if not rejection:
+                            outcome = 'cleared'
+                            info.pop('validation_error', None)
+                            return candidate, outcome
+                        outcome = 'product_not_verified'
+                        info['validation_error'] = rejection
                 time.sleep(max(0, min(1, deadline - time.monotonic())))
             return response, outcome
         except KeyboardInterrupt:
@@ -473,7 +483,7 @@ class LabTransport:
             self._clock(not_before=time.time() + delay)
         return delay
 
-    def request_primary(self, url, accept, max_attempts=3):
+    def request_primary(self, url, accept, max_attempts=3, *, expected_recovery_sku=None):
         """Try only the selected lab route; the caller schedules recovery later."""
         attempts = []
         for attempt in range(1, max_attempts + 1):
@@ -494,7 +504,8 @@ class LabTransport:
                 response = self._fetch(url)
                 verification = None
                 if self.route == 'seleniumbase_chrome':
-                    response, verification = self._check_verification(url, response, 'primary')
+                    response, verification = self._check_verification(
+                        url, response, 'primary', accept=accept, expected_sku=expected_recovery_sku)
                 status, final, body = response[:3]
                 retry_after = response[3] if len(response) > 3 else None
                 delay = self._honor_retry_after(status, retry_after)
@@ -503,7 +514,7 @@ class LabTransport:
                 data = extract_next_data(body)
                 evidence = self._evidence(url, self.route, body, status)
                 valid = (not blocked and (status == 200 or status is None)
-                         and bool(final) and bool(data) and accept(data, final))
+                         and bool(final) and bool(data) and (verification == 'cleared' or accept(data, final)))
                 attempts.append({'route': self.route, 'attempt': attempt, 'status': status,
                                  'blocked': blocked, 'valid': bool(valid), 'retry_after_seconds': delay,
                                  'started_at_utc': started_at, 'evidence': evidence})

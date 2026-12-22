@@ -26,7 +26,9 @@
 
 기존 통합 크롤러는 프로젝트 루트에서 `python -m walmart.tv.wmart_tv_crawl`로 새 배치를 실행합니다. 목록이 완성된 배치의 상세 재개 명령은 `python -m walmart.tv.wmart_tv_crawl --resume-from detail --batch-id <batch_id>`입니다. 기존 호환 옵션 `--resume-from main`, `--resume-from bsr` 또는 배치 ID만 지정한 경우에도 목록을 재수집하지 않습니다.
 
-화면을 표시할 수 있는 Windows 세션에서는 SeleniumBase 차례에 Chrome 창이 자동으로 열립니다. `[WALMART VERIFICATION]` 로그가 나오면 열린 Chrome 탭에서 직접 확인을 완료하세요. 최대 3분간 같은 탭을 관찰하며, 상품 데이터가 돌아오면 기존 상품 검증을 거쳐 이어서 수집합니다. 화면을 표시할 수 없는 세션에서는 확인을 기다리지 않고 기존 실패 처리로 돌아갑니다.
+화면을 표시할 수 있는 Windows 세션에서는 SeleniumBase 차례에 수집 전용 Chrome 창이 별도 프로필로 자동 실행됩니다. 같은 배치에서는 이 창을 계속 사용합니다. 화면을 표시할 수 없는 세션은 기존 헤드리스 SeleniumBase를 사용합니다.
+
+`[WALMART VERIFICATION]` 로그가 나오면 크롤러가 연 탭에서 수동 확인을 완료하세요. 최대 3분간 같은 탭을 관찰합니다. 상세 복구는 대상 상품 ID, SKU, 상품명, 현재 가격, 화면 크기를 확인하고 기존 응답 검증도 통과했을 때 기록합니다. 목록에서 SKU를 추출할 수 있으면 상세에서 확인한 SKU와 대조합니다. 검증 후에도 상품 정보를 확인할 수 없으면 `product_not_verified`를 기록합니다.
 
 `transport_events.jsonl`에 검증 감지 시각(UTC), 요청·검증 URL, 캡처와 결과를 기록합니다. PNG는 배치의 `evidence/`에 남습니다. `status.json`의 `transport_request_counts`는 이번 실행의 검증 감지·해소·미해소와 상품 상세 요청 실패 **시도**를 따로 집계합니다. 상세 미저장은 기존 적재 결과 기준으로 집계합니다.
 
