@@ -26,6 +26,7 @@ $files = @(
     'walmart/tv/lab_listing.py', 'walmart/tv/lab_next_data.py', 'walmart/tv/lab_partial_recovery.py',
     'walmart/tv/lab_saved_full.py', 'walmart/tv/lab_saved_partial.py', 'walmart/tv/lab_staged_details.py',
     'walmart/tv/lab_transport.py', 'walmart/tv/seleniumbase_adapter.py', 'walmart/tv/seleniumbase_worker.py',
+    'walmart/tv/verification_page.py',
     'walmart/tv/walmart_tv_telegram.py', 'walmart/tv/walmart_telegram_setup.ps1', 'walmart/tv/telegram_setup.bat',
     'walmart/tv/seleniumbase_isolation.py', 'walmart/tv/requirements-lab.lock',
     'walmart/tv/requirements-seleniumbase.lock', 'walmart/tv/setup_windows.ps1', 'walmart/tv/setup_windows.bat',

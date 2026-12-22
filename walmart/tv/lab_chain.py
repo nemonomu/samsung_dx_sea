@@ -14,6 +14,7 @@ class ChainedTransport:
         self.backup_only = backup_only
         self.event_path = None
         self.evidence_dir = None
+        self.manual_verification = False
         self._request_lock = threading.RLock()
 
     def __getattr__(self, name):
@@ -22,6 +23,8 @@ class ChainedTransport:
     def _prepare(self, client):
         client.event_path = self.event_path
         client.evidence_dir = self.evidence_dir
+        client.manual_verification = self.manual_verification
+        client.request_counts = self.control.request_counts
         return client
 
     def request_primary(self, url, accept, max_attempts=3):

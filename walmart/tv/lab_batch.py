@@ -105,6 +105,7 @@ def run_lab_batch(integrated):
               'chain': bool(getattr(integrated, '_lab_chain', False)),
               'runtime': getattr(integrated, '_lab_runtime', {}),
               'state': 'running', 'stages': dict(previous.get('stages') or {}), 'errors': []})
+    status.pop('transport_request_counts', None)
     write_status(root / 'status.json', status)
     listing_passes = {}
     crawlers = {}
@@ -285,6 +286,11 @@ def run_lab_batch(integrated):
         return False
     finally:
         cleanup_error = None
+        counts = getattr(transport, 'request_counts', {})
+        status['transport_request_counts'] = {
+            key: counts.get(key, 0) for key in ('verification_detected', 'verification_cleared',
+                                               'verification_failed', 'product_request_attempt_failed')}
+        print(f"[WALMART REQUEST COUNTS] {json.dumps(status['transport_request_counts'])}", flush=True)
         for listing in crawlers.values():
             try:
                 if listing.db_conn and not listing.db_conn.closed:

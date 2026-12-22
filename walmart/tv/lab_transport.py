@@ -10,10 +10,11 @@ import re
 import uuid
 import shutil
 import threading
+from collections import Counter
 from datetime import datetime, timezone
 from email.utils import parsedate_to_datetime
 from pathlib import Path
-from urllib.parse import parse_qs, urlparse
+from urllib.parse import parse_qs, urlparse, urlencode
 
 if __package__:
     from .wmart_tv_next_data import (WalmartNextDataClient, extract_next_data, is_blocked_html,
@@ -23,6 +24,7 @@ if __package__:
                                      item_id_from_url, get_initial_data, product_scope_query_params,
                                      build_btf_request, parse_btf_similar)
     from walmart.tv import btf_hash
+    from .verification_page import is_verification_page
 else:
     from wmart_tv_next_data import (WalmartNextDataClient, extract_next_data, is_blocked_html,
                                    parse_listing_products, parse_detail_product, parse_review_page,
@@ -31,6 +33,7 @@ else:
                                    item_id_from_url, get_initial_data, product_scope_query_params,
                                    build_btf_request, parse_btf_similar)
     import btf_hash
+    from verification_page import is_verification_page
 
 _ca_lock = threading.Lock()
 
@@ -51,6 +54,7 @@ def configure_ca():
 
 REQUEST_SPACING = 5.0
 BLOCKED_REQUEST_SPACING = 10.1  # used for the rest of the process after a 401/403/429
+MANUAL_VERIFICATION_TIMEOUT = 180
 _block_seen = False
 
 
@@ -74,9 +78,19 @@ def sanitize_evidence(value):
     return value
 
 
+def verification_log_url(url):
+    parsed = urlparse(url or '')
+    query = parse_qs(parsed.query)
+    public_query = {key: query[key] for key in ('q', 'sort', 'page') if key in query}
+    return parsed._replace(netloc=parsed.netloc.rsplit('@', 1)[-1],
+                           query=urlencode(public_query, doseq=True), fragment='').geturl()
+
+
 class LabTransport:
     def __init__(self, route, backup_only=False):
         self.route = route
+        self.manual_verification = False
+        self.request_counts = Counter()
         self._fetch = None
         self._close = lambda: None
         configure_ca()
@@ -113,7 +127,7 @@ class LabTransport:
             state = {'client': None, 'requested_url': None}
             def ensure_browser():
                 if state['client'] is None:
-                    state['client'] = SeleniumBaseSession()
+                    state['client'] = SeleniumBaseSession(headed=self.manual_verification)
             def fetch(url):
                 ensure_browser()
                 try:
@@ -124,11 +138,11 @@ class LabTransport:
                     state['client'] = None
                     state['requested_url'] = None
                     raise
-            def snapshot():
+            def snapshot(timeout=90):
                 if state['client'] is None:
                     raise RuntimeError('no active Selenium session')
                 try:
-                    return state['client'].snapshot()
+                    return state['client'].snapshot(timeout)
                 except Exception:
                     state['client'] = None
                     state['requested_url'] = None
@@ -144,6 +158,71 @@ class LabTransport:
         else:
             raise ValueError('unknown transport')
         self.backup = WalmartNextDataClient(direct_enabled=False)
+
+    def _check_verification(self, url, response, purpose):
+        _, final, body = response[:3]
+        if not is_verification_page(body, final):
+            return response, None
+
+        incident = uuid.uuid4().hex
+        info = {'id': incident, 'route': self.route, 'purpose': purpose,
+                'requested_url': verification_log_url(url), 'verification_url': verification_log_url(final),
+                'detected_at_utc': datetime.now(timezone.utc).isoformat()}
+        self.request_counts['verification_detected'] += 1
+        self._event(url, 'verification_detected', info)
+        outcome = 'manual_unavailable'
+        try:
+            directory = getattr(self, 'evidence_dir', None)
+            if directory:
+                try:
+                    path = Path(directory).resolve() / f'verification_{incident}.png'
+                    path.parent.mkdir(parents=True, exist_ok=True)
+                    try:
+                        capture_error = self._selenium_state['client'].verification_screenshot(final, path)
+                    except Exception:
+                        self._selenium_state.update(client=None, requested_url=None)
+                        raise
+                    if not capture_error and not path.is_file():
+                        capture_error = 'screenshot_missing'
+                    info['screenshot'] = path.name if not capture_error else None
+                    if capture_error:
+                        info['screenshot_error'] = capture_error
+                except Exception as exc:
+                    info['screenshot_error'] = type(exc).__name__
+            else:
+                info['screenshot_error'] = 'evidence_directory_unavailable'
+            self._event(url, 'verification_capture', info)
+            if not self.manual_verification:
+                return response, outcome
+
+            print(f'[WALMART VERIFICATION] {incident} Open the current Chrome tab and verify manually. '
+                  f'Waiting up to {MANUAL_VERIFICATION_TIMEOUT} seconds. '
+                  f'Target: {info["requested_url"]}', flush=True)
+            deadline = time.monotonic() + MANUAL_VERIFICATION_TIMEOUT
+            outcome = 'timed_out'
+            while (remaining := deadline - time.monotonic()) > 0:
+                try:
+                    candidate = self._snapshot(timeout=min(15, remaining))
+                except Exception:
+                    outcome = 'browser_error'
+                    break
+                _, candidate_url, candidate_body = candidate[:3]
+                if (candidate_url and not is_blocked_html(candidate_body, candidate_url)
+                        and not is_verification_page(candidate_body, candidate_url)
+                        and extract_next_data(candidate_body)):
+                    outcome = 'cleared'
+                    return candidate, outcome
+                time.sleep(max(0, min(1, deadline - time.monotonic())))
+            return response, outcome
+        except KeyboardInterrupt:
+            outcome = 'interrupted'
+            raise
+        finally:
+            key = 'verification_cleared' if outcome == 'cleared' else 'verification_failed'
+            self.request_counts[key] += 1
+            self._event(url, 'verification_finished', {
+                **info, 'outcome': outcome, 'finished_at_utc': datetime.now(timezone.utc).isoformat()})
+            print(f'[WALMART VERIFICATION] {incident} outcome={outcome}', flush=True)
 
     def capture_similar(self, url, current_item, expected_zip=None, reuse=False,
                         initial_html=None, initial_final_url=None, wait_seconds=7):
@@ -180,6 +259,10 @@ class LabTransport:
                 _, final, body = self._fetch(url)[:3]
             deadline = time.monotonic() + max(0, wait_seconds)
             while True:
+                response, verification = self._check_verification(url, (None, final, body), 'similar')
+                _, final, body = response[:3]
+                if verification and verification != 'cleared':
+                    return unverified('verification_' + verification, final=final)
                 parsed_url = urlparse(str(final or ''))
                 data = extract_next_data(body or '')
                 product = get_initial_data(data).get('product') if data else None
@@ -273,10 +356,14 @@ class LabTransport:
                                                                                     if k != 'bytes'}})
 
     def _event(self, url, event, info):
+        parsed = urlparse(url)
+        if (event in ('request_finished', 'route_failed') and parsed.path.startswith('/ip/')
+                and info.get('valid') is False and info.get('purpose') != 'similar'
+                and info.get('failure_kind') != 'verification'):
+            self.request_counts['product_request_attempt_failed'] += 1
         path = getattr(self, 'event_path', None)
         if not path:
             return
-        parsed = urlparse(url)
         query = parse_qs(parsed.query)
         payload = {'event': event, 'path': parsed.path,
                    'page': query.get('page', [None])[0], **info}
@@ -405,10 +492,14 @@ class LabTransport:
                                                   'started_at_utc': started_at})
             try:
                 response = self._fetch(url)
+                verification = None
+                if self.route == 'seleniumbase_chrome':
+                    response, verification = self._check_verification(url, response, 'primary')
                 status, final, body = response[:3]
                 retry_after = response[3] if len(response) > 3 else None
                 delay = self._honor_retry_after(status, retry_after)
-                blocked = status in (401, 403, 429) or is_blocked_html(body, final)
+                verification_failed = verification and verification != 'cleared'
+                blocked = bool(verification_failed) or status in (401, 403, 429) or is_blocked_html(body, final)
                 data = extract_next_data(body)
                 evidence = self._evidence(url, self.route, body, status)
                 valid = (not blocked and (status == 200 or status is None)
@@ -416,6 +507,10 @@ class LabTransport:
                 attempts.append({'route': self.route, 'attempt': attempt, 'status': status,
                                  'blocked': blocked, 'valid': bool(valid), 'retry_after_seconds': delay,
                                  'started_at_utc': started_at, 'evidence': evidence})
+                if verification:
+                    attempts[-1]['verification_outcome'] = verification
+                if verification_failed:
+                    attempts[-1]['failure_kind'] = 'verification'
                 self._event(url, 'request_finished', attempts[-1])
                 if valid:
                     return {'data': data, 'html': body, 'attempts': attempts, 'final_url': final}

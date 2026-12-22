@@ -120,7 +120,9 @@ def _run(args, context):
         output.mkdir(parents=True, exist_ok=True)
         from walmart.tv.lab_chain import ChainedTransport
         from walmart.tv.lab_batch import run_lab_batch
+        from walmart.tv.seleniumbase_adapter import has_visible_desktop
         transport = ChainedTransport(backup_only=args.zenrows_recovery)
+        transport.manual_verification = not args.zenrows_recovery and has_visible_desktop()
         transport.event_path = output / 'transport_events.jsonl'
         transport.evidence_dir = output / 'evidence'
         crawler._lab_transport = transport
