@@ -129,6 +129,8 @@ def _run(args, context):
         crawler._lab_output_directory = output
         crawler._lab_chain = True
         crawler._lab_runtime = runtime_info()
+        crawler._lab_runtime['browser_session'] = (
+            'seleniumbase_headed' if transport.manual_verification else 'seleniumbase_headless')
         crawler._lab_previous_status = previous
         crawler._lab_zenrows_only = args.zenrows_recovery
         try:

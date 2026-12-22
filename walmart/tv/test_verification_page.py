@@ -11,7 +11,15 @@ from walmart.tv.verification_page import is_verification_page
 PRODUCT = 'https://www.walmart.com/ip/TV/123'
 BLOCKED = 'https://www.walmart.com/blocked?token=private'
 VERIFICATION = '<title>Robot or human?</title><div id="px-captcha"><iframe></iframe></div>'
-PRODUCT_HTML = '<script id="__NEXT_DATA__">{"query":{"id":"123"}}</script>'
+def product_html(model='F123', price='$199.00'):
+    initial = {'product': {'usItemId': '123', 'name': '65-inch TV',
+                           'priceInfo': {'currentPrice': {'priceString': price}}},
+               'idml': {'specifications': [{'name': 'Model', 'value': model}]}}
+    data = {'query': {'id': '123'}, 'props': {'pageProps': {'initialData': initial}}}
+    return '<script id="__NEXT_DATA__">' + json.dumps(data) + '</script>'
+
+
+PRODUCT_HTML = product_html()
 
 
 class VerificationPageTest(unittest.TestCase):
@@ -77,6 +85,21 @@ class VerificationPageTest(unittest.TestCase):
             self.assertTrue(response['data'])
             capture = next(event for event in self.events(client) if event['event'] == 'verification_capture')
             self.assertEqual(capture['screenshot_error'], 'verification_page_changed')
+
+    def test_screen_disappearance_without_the_expected_sku_and_price_is_not_recovery(self):
+        for html, reason in ((product_html('WRONG'), 'sku_mismatch'),
+                             (product_html(price=''), 'current_price_missing')):
+            with self.subTest(reason=reason), tempfile.TemporaryDirectory() as directory:
+                client, _ = self.make_transport(directory, manual=True)
+                client._snapshot = Mock(return_value=(None, PRODUCT, html))
+                with patch('walmart.tv.lab_transport.MANUAL_VERIFICATION_TIMEOUT', 0.1):
+                    result = client.request_primary(
+                        PRODUCT, lambda *_: True, max_attempts=1, expected_recovery_sku='F123')
+                self.assertIsNone(result['data'])
+                self.assertEqual(result['attempts'][0]['verification_outcome'], 'product_not_verified')
+                self.assertNotIn('verification_cleared', client.request_counts)
+                finished = next(event for event in self.events(client) if event['event'] == 'verification_finished')
+                self.assertEqual(finished['validation_error'], reason)
 
     @staticmethod
     def make_transport(directory, *, manual):

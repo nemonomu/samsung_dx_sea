@@ -24,7 +24,7 @@ class WalmartLabClient(WalmartNextDataClient):
 
     def fetch_next_data(self, url, direct_retries=1, use_zenrows=True,
                         js_render_fallback=True, accept_response=None, *,
-                        accept_direct_review=None):
+                        accept_direct_review=None, expected_recovery_sku=None):
         parsed = urlparse(url)
         validation = {}
 
@@ -94,7 +94,8 @@ class WalmartLabClient(WalmartNextDataClient):
         if self.phase == 'primary':
             remaining = max(0, 3 - self.primary_attempts.get(url, 0))
             if remaining:
-                result = self.transport.request_primary(url, accept, max_attempts=remaining)
+                result = self.transport.request_primary(
+                    url, accept, max_attempts=remaining, expected_recovery_sku=expected_recovery_sku)
                 self.primary_attempts[url] = self.primary_attempts.get(url, 0) + len(result.get('attempts') or [])
             else:
                 result = {'data': None, 'html': '', 'final_url': None,
