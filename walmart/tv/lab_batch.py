@@ -3,6 +3,7 @@ import json
 import os
 import tempfile
 import time
+from collections.abc import Mapping
 from pathlib import Path
 
 from walmart.tv.lab_listing import ListingPass
@@ -286,7 +287,9 @@ def run_lab_batch(integrated):
         return False
     finally:
         cleanup_error = None
-        counts = getattr(transport, 'request_counts', {})
+        counts = getattr(transport, 'request_counts', None)
+        if not isinstance(counts, Mapping):
+            counts = {}
         status['transport_request_counts'] = {
             key: counts.get(key, 0) for key in ('verification_detected', 'verification_cleared',
                                                'verification_failed', 'product_request_attempt_failed')}
