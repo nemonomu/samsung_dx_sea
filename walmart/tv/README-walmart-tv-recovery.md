@@ -26,6 +26,10 @@
 
 기존 통합 크롤러는 프로젝트 루트에서 `python -m walmart.tv.wmart_tv_crawl`로 새 배치를 실행합니다. 목록이 완성된 배치의 상세 재개 명령은 `python -m walmart.tv.wmart_tv_crawl --resume-from detail --batch-id <batch_id>`입니다. 기존 호환 옵션 `--resume-from main`, `--resume-from bsr` 또는 배치 ID만 지정한 경우에도 목록을 재수집하지 않습니다.
 
+화면을 표시할 수 있는 Windows 세션에서는 SeleniumBase 차례에 Chrome 창이 자동으로 열립니다. `[WALMART VERIFICATION]` 로그가 나오면 열린 Chrome 탭에서 직접 확인을 완료하세요. 최대 3분간 같은 탭을 관찰하며, 상품 데이터가 돌아오면 기존 상품 검증을 거쳐 이어서 수집합니다. 화면을 표시할 수 없는 세션에서는 확인을 기다리지 않고 기존 실패 처리로 돌아갑니다.
+
+`transport_events.jsonl`에 검증 감지 시각(UTC), 요청·검증 URL, 캡처와 결과를 기록합니다. PNG는 배치의 `evidence/`에 남습니다. `status.json`의 `transport_request_counts`는 이번 실행의 검증 감지·해소·미해소와 상품 상세 요청 실패 **시도**를 따로 집계합니다. 상세 미저장은 기존 적재 결과 기준으로 집계합니다.
+
 실행이 끝나면 텔레그램으로 완료·부분 수집·오류·중단을 한 번 알립니다. `walmart/tv/.env.telegram`이 있으면 파일의 `TELEGRAM_BOT_TOKEN`과 `TELEGRAM_CHAT_ID`를 먼저 사용합니다. 이 파일은 Git과 배포 ZIP에서 제외됩니다. 파일이 없으면 실행하는 Windows 사용자의 Walmart 암호화 설정이나 기존 Carrefour 설정을 사용합니다.
 
 Walmart 암호화 설정을 새로 등록하려면 대상 PC에서 봇에 `/start`를 보낸 뒤 `telegram_setup.bat`을 실행하세요. 개인 대화가 하나만 감지되어야 합니다. 암호화 설정은 등록한 Windows 사용자에게 연결됩니다. 설정이 없거나 알림이 실패해도 수집 결과는 바뀌지 않습니다. Python 시작 전 BAT 오류, 강제 종료, 인자 오류 및 중복 실행으로 시작하지 않은 경우는 알리지 못합니다. 설정 BAT는 메시지를 보내지 않습니다.

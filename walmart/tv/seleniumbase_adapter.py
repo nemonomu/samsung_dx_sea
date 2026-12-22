@@ -2,12 +2,38 @@
 import json,os,queue,subprocess,threading
 from pathlib import Path
 ROOT=Path(__file__).parent
+
+
+def has_visible_desktop():
+    if os.name != 'nt':
+        return False
+    import ctypes
+    from ctypes import wintypes
+
+    user32 = ctypes.WinDLL('user32')
+    station = user32.GetProcessWindowStation
+    station.argtypes = ()
+    station.restype = wintypes.HANDLE
+    get_info = user32.GetUserObjectInformationW
+    get_info.argtypes = (wintypes.HANDLE, ctypes.c_int, ctypes.c_void_p, wintypes.DWORD,
+                        ctypes.POINTER(wintypes.DWORD))
+    get_info.restype = wintypes.BOOL
+    # USEROBJECTFLAGS has two BOOLs followed by the display flags DWORD.
+    flags = (wintypes.DWORD * 3)()
+    UOI_FLAGS, WSF_VISIBLE = 1, 1
+    return bool(get_info(station(), UOI_FLAGS, ctypes.byref(flags), ctypes.sizeof(flags), None)
+                and flags[2] & WSF_VISIBLE)
+
+
 class SeleniumBaseSession:
-    def __init__(self):
+    def __init__(self, *, headed=False):
         self.messages=queue.Queue();self.errors=[]
         python=os.environ.get('WALMART_SELENIUMBASE_PYTHON') or str(ROOT/'seleniumbase-venv'/'Scripts'/'python.exe')
         env=os.environ.copy();env['PYTHONUTF8']='1'
-        self.process=subprocess.Popen([str(python),'-u',str(ROOT/'seleniumbase_worker.py')],cwd=str(ROOT),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding='utf-8',errors='replace',text=True,bufsize=1,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
+        command = [str(python), '-u', str(ROOT / 'seleniumbase_worker.py')]
+        if headed:
+            command.append('--headed')
+        self.process=subprocess.Popen(command,cwd=str(ROOT),stdin=subprocess.PIPE,stdout=subprocess.PIPE,stderr=subprocess.PIPE,encoding='utf-8',errors='replace',text=True,bufsize=1,env=env,creationflags=getattr(subprocess,'CREATE_NO_WINDOW',0))
         def out():
             for line in self.process.stdout:self.messages.put(line)
             self.messages.put(None)
@@ -24,10 +50,10 @@ class SeleniumBaseSession:
         except queue.Empty:raise TimeoutError('SeleniumBase worker timed out')
         if line is None:raise RuntimeError('SeleniumBase worker exited: '+' '.join(self.errors[-3:]))
         return json.loads(line)
-    def _request(self,request):
+    def _request(self,request,timeout=90):
         try:
             self.process.stdin.write(json.dumps(request)+'\n');self.process.stdin.flush()
-            reply=self._read(90)
+            reply=self._read(timeout)
             if reply.get('status')!='ok':raise RuntimeError(reply.get('error','fetch failed'))
             return tuple(reply['result'])
         except BaseException:
@@ -35,9 +61,12 @@ class SeleniumBaseSession:
             raise
     def get(self,url):
         return self._request({'op':'fetch','url':url})
-    def snapshot(self):
+    def snapshot(self, timeout=90):
         """Read the active page without navigation or a new retailer request."""
-        return self._request({'op':'snapshot'})
+        return self._request({'op':'snapshot'}, timeout)
+    def verification_screenshot(self, url, path):
+        error, = self._request({'op': 'verification_screenshot', 'url': url, 'path': str(path)}, 15)
+        return error
     def close(self):
         if self.process.poll() is None:
             try:

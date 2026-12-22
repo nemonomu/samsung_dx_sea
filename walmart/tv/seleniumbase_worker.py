@@ -3,6 +3,7 @@ import contextlib,json,sys,tempfile
 from seleniumbase import SB
 import seleniumbase_isolation as isolation
 from seleniumbase_isolation import install_probe_guard,free_debug_port,verify_debug_owner
+from verification_page import is_verification_page
 output=sys.stdout
 
 def emit(value):
@@ -14,7 +15,8 @@ try:
     port=free_debug_port()
     profile=tempfile.TemporaryDirectory(prefix='seleniumbase-lab-')
     with contextlib.redirect_stdout(sys.stderr):
-        manager=SB(uc=True,test=True,ad_block=True,headless=True,locale_code='es-MX',
+        headed = '--headed' in sys.argv[1:]
+        manager=SB(uc=True,test=True,ad_block=True,headless=not headed,headed=headed,locale_code='es-MX',
                    chromium_arg='--remote-debugging-port='+str(port),user_data_dir=profile.name)
         sb=manager.__enter__()
         verify_debug_owner(port)
@@ -33,7 +35,22 @@ try:
         try:
             item=json.loads(line)
             if item.get('op')=='close':break
-            if item.get('op') not in ('fetch','snapshot'):raise ValueError('unsupported command')
+            if item.get('op') not in ('fetch','snapshot','verification_screenshot'):
+                raise ValueError('unsupported command')
+            if item['op']=='verification_screenshot':
+                error = None
+                try:
+                    with contextlib.redirect_stdout(sys.stderr):
+                        current = sb.cdp.get_current_url() if activated else None
+                        if current != item['url'] or not is_verification_page(
+                                sb.cdp.get_page_source(include_shadow_dom=False), current):
+                            error = 'verification_page_changed'
+                        else:
+                            sb.cdp.save_screenshot(item['path'])
+                except Exception as exc:
+                    error = type(exc).__name__
+                emit({'status':'ok','result':[error]})
+                continue
             with contextlib.redirect_stdout(sys.stderr):
                 if item['op']=='fetch':
                     if not activated:
