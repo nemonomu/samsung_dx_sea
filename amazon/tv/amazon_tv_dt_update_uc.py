@@ -185,47 +185,42 @@ def scroll_to_reviews(driver):
         pass
 
 
-def extract_reviews(driver, xpaths, max_reviews=8):
-    """Pair each active container XPath with its body XPath, including mixed layouts."""
-    max_reviews = min(max_reviews, 8)
-    if max_reviews <= 0:
-        return None, 0
-    cards = {}
-    for field, xp in xpaths.items():
-        if not xp or not (field == 'review_container' or field.startswith('review_container_fallback')):
-            continue
-        content_xp = xpaths.get('review_content' + field[len('review_container'):]) or xpaths.get('review_content')
-        if not content_xp:
+def extract_reviews(driver, xpaths, max_reviews=20):
+    """review_container 체인 → 매칭 suffix의 review_content로 본문 추출 (운영 로직 이식)."""
+    # 컨테이너 체인: base → _fallback1 → _fallback2 (이름 정렬)
+    container_fields = ['review_container'] + sorted(
+        k for k in xpaths if k.startswith('review_container_fallback'))
+    containers, matched = [], None
+    for field in container_fields:
+        xp = xpaths.get(field)
+        if not xp:
             continue
         try:
-            containers = driver.find_elements(By.XPATH, xp)
+            els = driver.find_elements(By.XPATH, xp)
         except WebDriverException:
-            continue
-        for card in containers:
-            if card in cards:
-                continue
-            try:
-                parts = card.find_elements(By.XPATH, content_xp)
-                text = ' '.join(p.text or p.get_attribute('textContent') or '' for p in parts)
-                if text.strip():
-                    cards[card] = ' '.join(text.split())
-            except WebDriverException:
-                continue
-    if not cards:
-        return None, 0
-    ordered = driver.execute_script("""
-        const cards = arguments[0];
-        return cards.filter(c => !cards.some(d => c !== d && c.contains(d)))
-            .sort((a,b) => a.compareDocumentPosition(b) & 4 ? -1 : 1);
-    """, list(cards))
-    reviews, seen = [], set()
-    for card in ordered:
-        key = card.get_attribute('data-review-id') or card.get_attribute('id') or card
-        if key not in seen:
-            seen.add(key)
-            reviews.append(cards[card])
-        if len(reviews) >= max_reviews:
+            els = []
+        if els:
+            containers, matched = els[:max_reviews], field
             break
+    if not containers:
+        return None, 0
+
+    suffix = matched[len('review_container'):]
+    content_field = 'review_content' + suffix
+    content_xp = xpaths.get(content_field) or xpaths.get('review_content')
+    if not content_xp:
+        return None, 0
+
+    reviews = []
+    for c in containers:
+        try:
+            parts = c.find_elements(By.XPATH, content_xp)
+        except WebDriverException:
+            parts = []
+        text = ' '.join((p.text or p.get_attribute('textContent') or '').strip() for p in parts)
+        text = ' '.join(text.split())
+        if text:
+            reviews.append(text)
     if not reviews:
         return None, 0
     formatted = [f"review{i} - {r}" for i, r in enumerate(reviews, 1)]
@@ -331,18 +326,6 @@ def main():
                 src = driver.page_source
                 g = is_gated(src)
                 content, count = (None, 0) if g else extract_reviews(driver, xpaths)
-                if not g and count < 8:
-                    time.sleep(3)
-                    try:
-                        retry_gated = is_gated(driver.page_source)
-                        if retry_gated and not count:
-                            g = True
-                        elif not retry_gated:
-                            retry, n = extract_reviews(driver, xpaths)
-                            if n > count:
-                                content, count = retry, n
-                    except WebDriverException as exc:
-                        print(f"[WARN] Review retry failed, keeping {count} cards: {exc}")
                 entry.update({'gated': g, 'review_count': count})
                 if g:
                     gated += 1

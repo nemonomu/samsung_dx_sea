@@ -1379,7 +1379,7 @@ class AmazonTVDetailCrawler(AmazonBaseCrawler):
             else:
                 print(f"  [리뷰] 상품 상세페이지에서 추출 중...")
                 detailed_review_content, extracted_count, review_gated = self.extract_reviews_with_retry(
-                    tree, max_reviews=8, page_html=page_html
+                    tree, max_reviews=20, page_html=page_html
                 )
                 print(f"  [리뷰] 상품 상세페이지 추출 완료: {extracted_count}건")
                 if review_gated:
