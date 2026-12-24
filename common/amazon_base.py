@@ -742,40 +742,43 @@ class AmazonBaseCrawler(BaseCrawler):
             return page_sku, 'Item Model Number'
         return None, None
 
-    def extract_reviews_from_detail_page(self, tree, max_reviews=20):
-        """상세페이지에서 리뷰 추출: review_container와 같은 suffix의 review_content를 매칭한다."""
+    def extract_reviews_from_detail_page(self, tree, max_reviews=8):
+        """Collect all active card layouts in page order, counting a card only once."""
         try:
-            review_containers, matched_container_field = self.safe_extract_chain_list(tree, 'review_container')
-            if not review_containers:
-                print("[ERROR] review_container not matched in any chain xpath")
+            max_reviews = min(max_reviews, 8)
+            if max_reviews <= 0:
                 return None, 0
-            review_containers = review_containers[:max_reviews]
+            cards = {}
+            for field, xpath in self.get_chain_xpaths('review_container'):
+                content = 'review_content' + field[len('review_container'):]
+                if not self.xpaths.get(content, {}).get('xpath'):
+                    content = 'review_content'
+                try:
+                    containers = tree.xpath(xpath)
+                except Exception as exc:
+                    print(f"[WARN] {field}: {exc}")
+                    continue
+                for node in containers:
+                    if node in cards:
+                        continue
+                    text = self.safe_extract_join(node, content, separator=' ')
+                    if text and text.strip():
+                        cards[node] = ' '.join(text.split())
 
-            suffix = matched_container_field[len('review_container'):]
-            paired_content_field = 'review_content' + suffix
-
-            if self.xpaths.get(paired_content_field, {}).get('xpath'):
-                content_field = paired_content_field
-            elif self.xpaths.get('review_content', {}).get('xpath'):
-                print(f"[WARN] {paired_content_field} 미등록 → review_content 로 폴백")
-                content_field = 'review_content'
-            else:
-                print("[ERROR] review_content / 페어 content XPath 모두 미등록")
-                return None, 0
-
-            cleaned_reviews = []
-            for container in review_containers:
-                text = self.safe_extract_join(container, content_field, separator=' ')
-                if text:
-                    cleaned = ' '.join(text.split())
-                    if cleaned:
-                        cleaned_reviews.append(cleaned)
-
-            if not cleaned_reviews:
-                return None, 0
-
-            formatted_reviews = [f"review{idx} - {review}" for idx, review in enumerate(cleaned_reviews, 1)]
-            return ' ||| '.join(formatted_reviews), len(cleaned_reviews)
+            # A legacy wrapper can also contain a matched card from the new layout.
+            wrappers = {parent for node in cards for parent in node.iterancestors() if parent in cards}
+            reviews, seen = [], set()
+            for node in tree.iter():
+                if node not in cards or node in wrappers:
+                    continue
+                key = node.get('data-review-id') or node.get('id') or node
+                if key in seen:
+                    continue
+                seen.add(key)
+                reviews.append(f"review{len(reviews) + 1} - {cards[node]}")
+                if len(reviews) >= max_reviews:
+                    break
+            return ' ||| '.join(reviews) or None, len(reviews)
 
         except Exception as e:
             print(f"[ERROR] Review extraction failed: {e}")
@@ -803,12 +806,12 @@ class AmazonBaseCrawler(BaseCrawler):
             return False
         return any(marker in source for marker in self.REVIEW_GATE_MARKERS)
 
-    def extract_reviews_with_retry(self, tree, max_reviews=20, page_html=None):
+    def extract_reviews_with_retry(self, tree, max_reviews=8, page_html=None):
         """리뷰 추출 + 게이트 감지 + lazy-load 3단 재시도 (SIEL detail.py 검증 패턴 이식).
 
         - 게이트 감지 시 재시도 없이 즉시 반환 (재시도 무의미 — 세션 단위 차단)
-        - 1차 추출 실패 시: 리뷰 섹션 scrollIntoView → 3초 대기 → 재파싱/재추출
-        - 재실패 시: 3초 추가 대기 → 최종 재추출
+        - 상한 미만이면: 리뷰 섹션 scrollIntoView → 3초 대기 → 재파싱/재추출
+        - 여전히 상한 미만이면: 3초 추가 대기 → 최종 재추출
           (SIEL: "같은 product가 timing 따라 fill/null 변동. full-run 0/N 회귀 방지")
 
         Returns:
@@ -820,15 +823,16 @@ class AmazonBaseCrawler(BaseCrawler):
             except Exception:
                 page_html = ''
 
+        max_reviews = min(max_reviews, 8)
         if self.is_review_gated(page_html):
             print("  [리뷰] 로그인 게이트 감지 (account verification) → 추출 불가")
             return None, 0, True
 
         content, count = self.extract_reviews_from_detail_page(tree, max_reviews)
-        if count:
+        if count >= max_reviews:
             return content, count, False
 
-        # lazy-load 재시도 1: 리뷰 섹션 중앙 스크롤 + settle
+        # A featured card can render before the list. Keep the best single snapshot.
         try:
             self.page.run_js(
                 "var e = document.getElementById('reviewsMedley')"
@@ -837,30 +841,22 @@ class AmazonBaseCrawler(BaseCrawler):
             )
         except Exception:
             pass
-        time.sleep(3)
-        try:
-            tree = html.fromstring(self.page.html)
-        except Exception:
-            return content, count, False
-        content, count = self.extract_reviews_from_detail_page(tree, max_reviews)
-        if count:
-            print("  [리뷰] lazy-load 재시도 1차 성공")
-            return content, count, False
-
-        # lazy-load 재시도 2: 추가 대기 후 최종 시도
-        time.sleep(3)
-        try:
-            page_html = self.page.html
-            tree = html.fromstring(page_html)
-        except Exception:
-            return content, count, False
-        content, count = self.extract_reviews_from_detail_page(tree, max_reviews)
-        if count:
-            print("  [리뷰] lazy-load 재시도 2차 성공")
-            return content, count, False
-
-        # 최종 실패 — 스크롤/렌더 중 게이트가 새로 떴는지 재확인
-        return content, count, self.is_review_gated(page_html)
+        for attempt in (1, 2):
+            time.sleep(3)
+            try:
+                page_html = self.page.html
+                tree = html.fromstring(page_html)
+            except Exception:
+                continue
+            if self.is_review_gated(page_html):
+                return content, count, True
+            new_content, new_count = self.extract_reviews_from_detail_page(tree, max_reviews)
+            if new_count > count:
+                print(f"  [리뷰] lazy-load 재시도 {attempt}차: {count} → {new_count}건")
+                content, count = new_content, new_count
+            if count >= max_reviews:
+                break
+        return content, count, False
 
     def save_debug_html(self, tag, max_files=3, counter_attr='_debug_html_count'):
         """진단용 HTML 스냅샷을 logs/에 저장 (SIEL maybe_save_html 패턴).

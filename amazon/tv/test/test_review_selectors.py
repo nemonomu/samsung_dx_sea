@@ -2,6 +2,7 @@ import ast
 from pathlib import Path
 import traceback
 import unittest
+from unittest.mock import Mock
 
 from lxml import html
 
@@ -24,10 +25,10 @@ def load_methods(filename, class_name, names, namespace):
 class ReviewSelectorTests(unittest.TestCase):
     def setUp(self):
         base = load_methods('common/base_crawler.py', 'BaseCrawler',
-                            {'safe_extract_chain_list', 'safe_extract_join'}, {})
+                            {'get_chain_xpaths', 'safe_extract_join'}, {})
         amazon = load_methods('common/amazon_base.py', 'AmazonBaseCrawler',
-                              {'extract_reviews_from_detail_page', 'is_review_gated', 'REVIEW_GATE_MARKERS'},
-                              {'traceback': traceback})
+                              {'extract_reviews_from_detail_page', 'extract_reviews_with_retry', 'is_review_gated', 'REVIEW_GATE_MARKERS'},
+                              {'traceback': traceback, 'html': html, 'time': Mock()})
         class Crawler(amazon, base):
             pass
         self.crawler = Crawler()
@@ -48,6 +49,44 @@ class ReviewSelectorTests(unittest.TestCase):
                 tree = html.fromstring(f'<div data-hook="{hook}"><div data-hook="reviewRichContentContainer"><p>Good TV</p></div></div>')
                 self.assertEqual(self.crawler.extract_reviews_from_detail_page(tree), ('review1 - Good TV', 1))
         self.assertEqual(self.crawler.extract_reviews_from_detail_page(html.fromstring('<div>No reviews</div>')), (None, 0))
+
+    def test_mixed_cards_deduplicate_nodes_not_equal_text_and_limit_after_blanks(self):
+        template = '<div data-hook="{}"><div data-hook="reviewRichContentContainer"><p>{}</p></div></div>'
+        cards = template.format('reviewContainer', 'Great tv') + template.format('reviewContainer', '')
+        cards += '<div id="customerReviews"><div data-hook="review"><div data-hook="reviewTextContainer"><p>Great tv</p></div></div></div>'
+        cards += ''.join(template.format('mobley-review-content', i) for i in range(10))
+        text, count = self.crawler.extract_reviews_from_detail_page(html.fromstring(cards), 8)
+        self.assertEqual(count, 8)
+        self.assertTrue(text.startswith('review1 - Great tv ||| review2 - Great tv ||| review3 - 0'))
+        self.assertTrue(text.endswith('review8 - 5'))
+        self.assertEqual(self.crawler.extract_reviews_from_detail_page(html.fromstring(cards), 20), (text, 8))
+
+    def test_backfill_uses_both_live_layouts_and_deduplicates_review_ids(self):
+        source = ROOT / 'amazon/tv/amazon_tv_dt_update_uc.py'
+        fn = next(n for n in ast.parse(source.read_text(encoding='utf-8')).body
+                  if isinstance(n, ast.FunctionDef) and n.name == 'extract_reviews')
+        ns = {'By': Mock(), 'WebDriverException': RuntimeError}
+        exec(compile(ast.Module(body=[fn], type_ignores=[]), str(source), 'exec'), ns)
+        driver = Mock()
+        cards = [Mock() for _ in range(11)]
+        for i, card in enumerate(cards):
+            card.get_attribute.return_value = str(max(0, i - 1))
+            card.find_elements.return_value = [Mock(text=f'Body {i}')]
+        driver.find_elements.side_effect = [cards[:1], [], [], cards[1:]]
+        driver.execute_script.side_effect = lambda _, nodes: nodes
+        paths = {k:v['xpath'] for k,v in self.crawler.xpaths.items()}
+        text, count = ns['extract_reviews'](driver, paths, 20)
+        self.assertEqual(count, 8)
+        self.assertNotIn('Body 1 ', text)
+        self.assertTrue(text.endswith('review8 - Body 8'))
+
+    def test_partial_render_retries_without_losing_confirmed_text(self):
+        one = '<div data-hook="reviewContainer"><div data-hook="reviewRichContentContainer"><p>Great tv</p></div></div>'
+        for later, expected in ((one * 8, 8), ('<div/>', 1)):
+            self.crawler.page = Mock(html=later)
+            _, count, gated = self.crawler.extract_reviews_with_retry(html.fromstring(one), 8, one)
+            self.assertEqual((count, gated), (expected, False))
+            self.crawler.page.run_js.assert_called_once()
 
     def test_login_gate_and_normal_page(self):
         self.assertTrue(self.crawler.is_review_gated('Sign in to see customer reviews.'))
