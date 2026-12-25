@@ -7,7 +7,7 @@ RPC_PREFIX = "BESTBUY_SCRAPLING_RPC="
 
 
 def emit(payload):
-    sys.stdout.write(RPC_PREFIX + json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.write(RPC_PREFIX + json.dumps(payload, ensure_ascii=True) + "\n")
     sys.stdout.flush()
 
 

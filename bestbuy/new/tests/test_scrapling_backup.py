@@ -86,6 +86,14 @@ class ScraplingSessionConfigTests(unittest.TestCase):
 
 
 class ScraplingWorkerUnitTests(unittest.TestCase):
+    def test_rpc_output_preserves_unicode_with_legacy_windows_encoding(self):
+        raw = io.BytesIO()
+        text = io.TextIOWrapper(raw, encoding="cp1252", write_through=True)
+        with redirect_stdout(text):
+            scrapling_worker.emit({"ok": True, "result": "TV\u200bitem"})
+        payload = raw.getvalue().decode("ascii").strip()
+        self.assertEqual(json.loads(payload.removeprefix(scrapling_worker.RPC_PREFIX))["result"], "TV\u200bitem")
+
     def test_start_session_retries_without_real_chrome_and_supports_disable_http2(self):
         calls = []
 
@@ -161,6 +169,20 @@ class ScraplingSubprocessRpcTests(unittest.TestCase):
             # Worker remains alive after an application-level RPC error.
             still_alive = page.run_js("return 'ok';", timeout=5)
             self.assertEqual(json.loads(still_alive)["body"], "return 'ok';")
+        finally:
+            page.quit()
+
+    def test_rpc_request_preserves_unicode_with_legacy_worker_encoding(self):
+        self.worker_file.write_text(
+            FAKE_WORKER_SCRIPT.replace("import sys\n", "import sys\nsys.stdin.reconfigure(encoding='cp1252')\n", 1),
+            encoding="utf-8",
+        )
+        page = scrapling_session.ScraplingBrowserPage(
+            user_data_dir=self.temp.name, headless=True, executable=sys.executable, worker_path=self.worker_file,
+        )
+        try:
+            script = "return 'TV\u200bitem';"
+            self.assertEqual(json.loads(page.run_js(script, timeout=5))["body"], script)
         finally:
             page.quit()
 

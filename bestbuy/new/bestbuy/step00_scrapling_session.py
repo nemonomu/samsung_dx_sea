@@ -177,7 +177,7 @@ class ScraplingBrowserPage:
                     + (f": {tail}" if tail else "")
                 )
             try:
-                self._proc.stdin.write(json.dumps(payload, ensure_ascii=False) + "\n")
+                self._proc.stdin.write(json.dumps(payload, ensure_ascii=True) + "\n")
                 self._proc.stdin.flush()
             except OSError as exc:
                 self._force_kill()
