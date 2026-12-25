@@ -207,6 +207,15 @@ def graphql_response_diagnostic(body):
     return {"response_shape": shape, **graphql_diagnostic(errors)}
 
 
+def _print_console(line, stream):
+    try:
+        print(line, file=stream, flush=True)
+    except UnicodeEncodeError:
+        encoding = stream.encoding or "ascii"
+        escaped = line.encode(encoding, errors="backslashreplace").decode(encoding)
+        print(escaped, file=stream, flush=True)
+
+
 class RunLogger:
     def __init__(self, run_dir, heartbeat_seconds=10):
         folder = Path(run_dir) / "logs"
@@ -231,7 +240,7 @@ class RunLogger:
                       "elapsed_s": round(time.monotonic() - self.started, 2), "event": event, **fields}
             values = " ".join(f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in fields.items())
             line = f"{record['time']} [{event}] elapsed_s={record['elapsed_s']} {values}".rstrip()
-            print(line, file=self.stream, flush=True)
+            _print_console(line, self.stream)
             self.text.write(line + "\n")
             self.text.flush()
             self.structured.write(json.dumps(record, ensure_ascii=False) + "\n")
@@ -261,7 +270,7 @@ def event(name, **fields):
         _LOGGER.emit(name, **fields)
     else:
         values = " ".join(f"{key}={json.dumps(value, ensure_ascii=False)}" for key, value in fields.items())
-        print(f"[{name}] {values}", flush=True)
+        _print_console(f"[{name}] {values}", sys.stdout)
 
 
 @contextmanager

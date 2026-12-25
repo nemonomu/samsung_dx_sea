@@ -15,7 +15,9 @@ class BrowserDiagnostics:
         self.listener = None
         self.info = {"listener_status": "unavailable", "network_events": []}
         try:
-            listener = page.listen
+            listener = getattr(page, "listen", None)
+            if listener is None:
+                return
             if listener.listening:
                 self.info["listener_status"] = "already_in_use"
                 return

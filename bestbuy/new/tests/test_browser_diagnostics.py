@@ -4,6 +4,7 @@ import unittest
 from unittest.mock import Mock
 
 from bestbuy.step00_browser_diagnostics import BrowserDiagnostics
+from bestbuy.step00_scrapling_session import ScraplingBrowserPage
 
 
 class BrowserDiagnosticsTests(unittest.TestCase):
@@ -54,6 +55,19 @@ class BrowserDiagnosticsTests(unittest.TestCase):
                 self.assertIn("RuntimeError", json.dumps(result))
         result = BrowserDiagnostics(object()).finish(True)
         self.assertEqual(result["listener_status"], "unavailable")
+
+    def test_scrapling_without_listener_retains_page_diagnostics(self):
+        page = ScraplingBrowserPage.__new__(ScraplingBrowserPage)
+        page.url = "https://www.bestbuy.com/site/searchpage.jsp?private=value"
+        page.run_js = Mock(return_value={"ready_state": "complete", "online": True})
+
+        result = BrowserDiagnostics(page).finish(True)
+
+        self.assertNotIn("diagnostic_error", result)
+        self.assertEqual(result["listener_status"], "unavailable")
+        self.assertEqual(result["network_events"], [])
+        self.assertEqual(result["context_url"], "https://www.bestbuy.com/site/searchpage.jsp")
+        self.assertEqual(result["ready_state"], "complete")
 
     def test_existing_listener_is_not_reconfigured_or_stopped(self):
         page = self.page()

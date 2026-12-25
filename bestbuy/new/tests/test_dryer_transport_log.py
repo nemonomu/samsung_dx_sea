@@ -1,5 +1,9 @@
-"""Offline transport logging checks; no Chrome, network, DB or filesystem writes."""
+"""Offline logging checks without Chrome, network, or DB access."""
+import io
+import json
+import tempfile
 import unittest
+from contextlib import redirect_stdout
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7,6 +11,18 @@ from bestbuy import step00_dryer_log as log
 
 
 class DryerTransportLogTests(unittest.TestCase):
+    def test_console_encoding_does_not_drop_log_event(self):
+        evidence = "Whirlpool\u2122 dryer \u200b"
+        with tempfile.TemporaryDirectory() as directory, io.TextIOWrapper(io.BytesIO(), encoding="cp949") as console:
+            with redirect_stdout(console), log.run_logging(directory) as logger:
+                log.event("attribute_collected", sku_id="6585522", evidence=evidence)
+
+            console.flush()
+            self.assertIn(r"\u200b", console.buffer.getvalue().decode("cp949"))
+            self.assertIn(evidence, logger.text_path.read_text(encoding="utf-8"))
+            record = json.loads(logger.json_path.read_text(encoding="utf-8").splitlines()[-1])
+            self.assertEqual(record["evidence"], evidence)
+
     def helpers(self, fetch):
         listener = Mock(listening=False)
         listener.wait.return_value = []
